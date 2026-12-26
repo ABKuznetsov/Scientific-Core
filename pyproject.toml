@@ -1,0 +1,81 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scientific-core"
+version = "0.2.1b7"
+description = "Python infrastructure and SDK for scientific data, reproducible workflows and local execution."
+readme = { text = """# Scientific Core
+
+Scientific Core provides a Python SDK for managing versioned scientific data,
+provenance, operation contracts, local tasks, workflows and renderer-independent
+2D and 3D graphics.
+
+Requires Python 3.11 or newer. The runtime uses the Python standard library.
+
+Beta 7 adds bounded execution of short calculations with `group.run_blocks()`
+and supervised local commands with `ctx.run_external()`. Native thread
+observations include idle threads and may miss peaks between samples.
+The host receives complete blocks after their resource grants are released.
+
+Use `project.command_run(command_id)` to look up the recorded provenance
+of a committed calculation. Keep a separate copy of your original projects
+before upgrading. Beta 7 reads beta 6 checkpoints. Older installations
+cannot open session formats 5 through 8 with linked action history.
+
+Use `app.resources().project_readers()` to share a portable file index across
+independent readers. Build the command history index in the background,
+read a window of changes, or verify one complete array and its grid.
+For working journals, segmented array catalogs are opt-in. Pass a shared
+ResourceHost as history_host to budget retained inline project data.
+
+The SDK supports bounded task streams, restartable local queues, batch
+submission and partial result processing. Managed workers can use ctx.wait_for() to
+lend CPU slots while waiting for an event or future. Memory stays reserved.
+Keep polling the queue and acknowledge deliveries after saving their results.
+Use stable delivery IDs to protect external writes against retries.
+
+The SDK supports parallel local workflows, method checkpoints and reuse of
+verified results. Use trusted, thread-safe methods and keep a copy of existing
+journals before enabling new workflow events. Earlier readers may reject them.
+
+By default, managed calculations in applications running under the same
+user account share a budget for CPU slots and declared working memory.
+Use `app.resources()` for automatic coordination or pass a
+`ResourceHost(limits, machine=None)` for a local budget.
+
+```python
+from scientific_core.sdk import Application
+
+with Application() as app:
+    project = app.store.create("experiment")
+    print(project.revision)
+    print(app.catalog()["api_version"])
+```
+
+The pure Python wheel targets Windows, macOS and Linux. Local storage uses
+POSIX or native Windows file operations. Worker limits depend on
+the operating system. Use trusted code and local data sources. This beta
+does not provide a sandbox for untrusted Python extensions.
+""", content-type = "text/markdown" }
+requires-python = ">=3.11"
+dependencies = []
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["scientific_core", "scientific_core.*"]
+namespaces = false
