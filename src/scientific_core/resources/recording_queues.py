@@ -6,6 +6,7 @@ from math import ceil, isfinite
 from threading import Condition, Event, RLock, TIMEOUT_MAX
 
 from ..lifecycle import ScopeClosed
+from ..runtime.diagnostics import _phase
 from .budget import ResourceBusy
 from .policy import monotonic
 
@@ -88,13 +89,13 @@ class _ArchiveWindow:
                 self.reason = "draining"
             return self.limit
 
-        started, samples, self.pressure = observation
+        started, samples, self.pressure = observation[:3]
         if self.last is not None:
             interval = max(1e-6, started-self.last)
             rate = samples/interval
             self.rate = rate if not self.rate or interval >= 1 else .75*self.rate + .25*rate
         self.last = started
-        self.count += 1
+        self.count += observation[3] if len(observation) == 4 else 1
         self.write = max(now-started, self.write*.875)
         self.stall = now-self.since if self.since is not None else 0.
 
@@ -232,6 +233,7 @@ class _RecordingLane:
         self._since = self._elapsed = 0.
         self.refusals = self.foreground = self.background = self.waits = 0
         self.write_waits = self.write_timeouts = self.write_seconds = 0
+        self.commit_seconds = 0.
         with queues.lock:
             queues.members.add(self)
 
@@ -436,9 +438,14 @@ class _RecordingLane:
     @contextmanager
     def write(self, admission=None):
         q = self.queues
-        self._enter_writer(admission)
+        with _phase("recording_io_admission"):
+            self._enter_writer(admission)
         try:
+            start = monotonic()
             yield
+            elapsed = monotonic() - start
+            self.commit_seconds = (.75*self.commit_seconds + .25*elapsed
+                                   if self.commit_seconds else elapsed)
         finally:
             with q.lock:
                 q.writing -= 1

@@ -10,7 +10,7 @@ from ..plugins.package import _read_package, SDK_API
 from ..transport.memory import _task_memory
 from typing import Protocol
 
-from .context import ExecutionContext
+from .context import ExecutionContext, ExecutionTimeout
 from .external import _ThreadProbe, _configure_worker
 from .diagnostics import ExecutionTrace, _current, _phase
 from .worker_files import WorkerFileLimitExceeded, worker_files
@@ -18,6 +18,16 @@ from .worker_files import WorkerFileLimitExceeded, worker_files
 
 class RuntimeAdapter(Protocol):
     def invoke(self, handler, inputs, parameters, context: ExecutionContext): ...
+
+
+def _worker_reply(channel, label):
+    """A closed Windows pipe can fail in poll before recv reports EOF."""
+    try:
+        if channel.poll(0.02):
+            return channel.recv()
+    except (EOFError, BrokenPipeError, ConnectionResetError) as error:
+        raise RuntimeError(f"{label} exited without a result.") from error
+    return None
 
 
 def _invoke(handler, inputs, parameters, context):
@@ -178,11 +188,9 @@ class ProcessAdapter:
             while True:
                 context.checkpoint()
                 probe.observe_worker(child.pid)
-                if receive.poll(0.02):
-                    try:
-                        kind, value = receive.recv()
-                    except EOFError as error:
-                        raise RuntimeError("Worker exited without a result.") from error
+                reply = _worker_reply(receive, "Worker")
+                if reply is not None:
+                    kind, value = reply
                     if kind == "trace" and active:
                         active[0]._merge_report(value)
                     elif kind == "progress":
@@ -197,6 +205,8 @@ class ProcessAdapter:
                     elif kind == "file_limit":
                         raise WorkerFileLimitExceeded(*value)
                     elif kind == "error":
+                        if value[0] == "ExecutionTimeout":
+                            raise ExecutionTimeout(value[1])
                         if value[0] == "TimeoutError":
                             raise TimeoutError(value[1])
                         raise RuntimeError(f"Worker {value[0]}: {value[1]}")

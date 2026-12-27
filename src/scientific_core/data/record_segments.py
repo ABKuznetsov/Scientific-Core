@@ -304,15 +304,29 @@ class _Segments(_Registration):
                 self._publish(state, seal=True)
             return state.registered
 
-    def _store(self, state, row=None, *, seal=False):
+    def _same_segment(self, row, tail):
+        # A persistent storage claim can have an exact per-packet peak.
+        # Keep that path single. Use the raw size as a pre-encoding bound.
+        if self._claim:
+            return
+        size = self._size + _FRAME.size + len(row[3])
+        entries = len(self._tail) // _ENTRY.size + 1
+        for item in tail:
+            if size >= self._target or entries >= _MAX_ENTRIES:
+                break
+            yield item
+            size += _FRAME.size + len(item[3])
+            entries += 1
+
+    def _store(self, state, row=None, *, seal=False, following=()):
         # Compute the exact admission (old + staged HEAD, including any footer)
         # before touching a file. The index remains private until replacement.
         number = len(self._sealed)
         size, packed, compressed = self._size, self._encoded, self._compressed
         parts, entry = [], b""
-        if row is not None:
-            codec, header, data = _encode(row, self._compression, self._itemsize)
-            entry = _ENTRY.pack(row[0], row[1], size, codec)
+        for frame in ((row, *following) if row is not None else ()):
+            codec, header, data = _encode(frame, self._compression, self._itemsize)
+            entry += _ENTRY.pack(frame[0], frame[1], size, codec)
             parts.extend((header, data))
             size += len(header)+len(data)
             packed += len(data) if codec != _LOSS else 0
@@ -349,7 +363,7 @@ class _Segments(_Registration):
                 self._uncertain = True
                 raise
         if row and (metrics := _counters()) is not None:
-            metrics.packed_bytes += len(data)
+            metrics.packed_bytes += sum(len(parts[2*i+1]) for i in range(1+len(following)))
 
     def _commit(self, number, parts, head):
         path = self._path(number)
@@ -360,20 +374,24 @@ class _Segments(_Registration):
                     if stream.seek(0, 2) != self._size:
                         _invalid()
                     appended = True
-                    for part in parts:
-                        if stream.write(part) != len(part):
-                            raise OSError("Short segment write.")
-                    sync_file(stream)
+                    with _phase("recording_segment_write"):
+                        for part in parts:
+                            if stream.write(part) != len(part):
+                                raise OSError("Short segment write.")
+                    with _phase("recording_segment_sync"):
+                        sync_file(stream)
                 if not self._size:
                     sync_directory(self._root)
             with self._stage.open("xb") as out:
                 staged = True
                 if out.write(head) != len(head):
                     raise OSError("Short head write.")
-                sync_file(out)
+                with _phase("recording_head_sync"):
+                    sync_file(out)
             publishing = True
-            replace(self._stage, self._head)
-            sync_directory(self._root)
+            with _phase("recording_head_publish"):
+                replace(self._stage, self._head)
+                sync_directory(self._root)
         except BaseException as exc:
             # Beyond this point a replacement could already be visible. Never
             # truncate a possibly committed frame. Reopening resolves the tail.

@@ -6,6 +6,7 @@ from threading import Condition, Event, get_ident
 from time import perf_counter, perf_counter_ns, sleep
 
 from .budget import Resources, _EMPTY
+from . import _signals
 from ..runtime.diagnostics import _counters, _phase
 from ..lifecycle import _participating, ScopeClosed
 from ..transport.memory import _task_memory
@@ -24,6 +25,7 @@ class OwnerCalls:
         self._stop = Event()
         self._condition = Condition()
         self._active = 0
+        self.page = None
 
     def stop(self):
         self._stop.set()
@@ -31,6 +33,7 @@ class OwnerCalls:
     def close(self):
         with self._condition:
             self._condition.wait_for(lambda: not self._active)
+            self.page = None
 
     @contextmanager
     def tracked(self):
@@ -233,6 +236,11 @@ class Admission:
         self._input = None
         self._input_bytes = 0
         self.machine_lease = self.machine_index = self.machine_fd = None
+        self.machine_page = self.machine_before = self.machine_watch = None
+        self._provisional = None
+        self.machine_retry_at = 0.
+        self.machine_retries = 0
+        self._batch_start = None
         self.machine_limit = self.machine_reason = None
         self.learning = self.trial = None
         self.native = None
@@ -243,10 +251,22 @@ class Admission:
         self.native = self.native._merge(usage) if self.native else usage
 
     def release_machine(self):
-        lease = self.machine_lease
+        if self._provisional is not None:
+            request, transfer = self._provisional
+            self._provisional = None
+            host = self.group._host
+            with host._lock:
+                host._change(None, _EMPTY, source=self.group, previous=request, workload=self.workload)
+                self.group._results(transfer)
+            self.decision = None
+        self.machine_retry_at = 0.
+        self.machine_retries = 0
+        lease, index, page = self.machine_lease, self.machine_index, self.machine_page
+        self.machine_page = self.machine_before = self.machine_watch = None
         self.machine_lease = self.machine_index = self.machine_fd = None
         if lease is not None:
             lease.__exit__(None, None, None)
+            _signals.notify(page, index)
 
     def pin_input(self):
         if self.plan is None or self.plan.input_reservation is None:
@@ -270,8 +290,48 @@ class Admission:
             self._input._unpin_input()
             self._input = None
 
+    def _stage_bypass(self, queue, request):
+        """Reserve locally before aging a peer. No host lock over ledger I/O."""
+        from .budget import ResourceBusy
+        host = self.group._host
+        if not host._lock.acquire(blocking=False):
+            raise ResourceBusy("machine_busy")
+        try:
+            transfer = 0
+            if queue is not None and queue._retained + request.memory_bytes > self.group.limits.memory_bytes:
+                if queue._hold_results:
+                    raise ResourceBusy("results")
+                # Keep the actual results until the machine transaction commits.
+                # The grant covers the bytes borrowed from evictable results.
+                transfer = min(queue._retained, max(0, request.memory_bytes - host._capacity(self.group._path)))
+                self.group._results(-transfer)
+            try:
+                self.decision = host._admit_queue(queue, self, request)
+            except BaseException:
+                self.group._results(transfer)
+                raise
+            self._provisional = request, transfer
+        finally:
+            host._lock.release()
+
     def acquire(self, free, queue=None, result_reserve_bytes=None, *, wait_turn=False):
         from .budget import ResourceBusy
+        if (self.workload == "batch" and self._batch_start is None
+                and self.group.machine is not None):
+            self._batch_start = perf_counter_ns()
+        if self.machine_retry_at:
+            watch = self.machine_watch
+            changed = watch and _signals.changed(self.machine_page, watch[0])
+            if not changed and perf_counter() < self.machine_retry_at:
+                with _phase("machine_deferred_poll"):
+                    return False
+            if watch:
+                with _phase("machine_release_notice" if changed else "machine_release_timeout"):
+                    metrics = _counters()
+                    if metrics is not None:
+                        metrics.queue_ns += perf_counter_ns() - watch[1]
+            self.machine_watch = None
+        self.machine_retry_at = 0.
         options = self.plan.options if self.plan else (None,)
         if self.learning:
             options = self.learning.ordered(options)
@@ -306,7 +366,7 @@ class Admission:
             if host.machine is not None:
                 try:
                     with _phase("machine_admission"):
-                        request = host.machine._claim(self, request, queue is not None or wait_turn, local_room)
+                        request = host.machine._claim(self, request, queue is not None or wait_turn, local_room, queue)
                     if self.machine_reason == "memory":
                         host._trim_idle()
                 except ResourceBusy as error:
@@ -326,7 +386,16 @@ class Admission:
                     self.release_machine()
                     raise
             try:
-                if queue is not None and queue._retained + request.memory_bytes > self.group.limits.memory_bytes:
+                if self._provisional is not None:
+                    _, transfer = self._provisional
+                    if transfer:
+                        retired = []
+                        with host._lock:
+                            charged = queue._retained - transfer
+                            queue._trim_results(charged, retired)
+                            self.group._results(queue._retained - charged)
+                    self._provisional = None
+                elif queue is not None and queue._retained + request.memory_bytes > self.group.limits.memory_bytes:
                     if queue._hold_results:
                         self.release_machine()
                         self.reason = "results"
@@ -337,12 +406,12 @@ class Admission:
                     with host._lock:
                         self.group._results(-queue._retained)
                         try:
-                            self.decision = host._admit(self.group, request, self.workload)
+                            self.decision = host._admit_queue(queue, self, request)
                             queue._trim_results(host._capacity(self.group._path), retired)
                         finally:
                             self.group._results(queue._retained)
                 else:
-                    self.decision = host._admit(self.group, request, self.workload)
+                    self.decision = host._admit_queue(queue, self, request)
             except ResourceBusy as error:
                 self.release_machine()
                 self.reason = error.resource
@@ -353,6 +422,12 @@ class Admission:
             self.selected = option
             self.granted = self.held = request
             self.start = perf_counter_ns()
+            if self._batch_start is not None and _counters() is not None:
+                with _phase("machine_batch_service"):
+                    metrics = _counters()
+                    if metrics is not None:
+                        metrics.queue_ns += self.start - self._batch_start
+                self._batch_start = None
             return True
         return False
 

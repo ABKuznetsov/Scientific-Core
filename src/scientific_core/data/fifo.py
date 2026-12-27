@@ -545,7 +545,7 @@ class StreamingBuffer:
         """Drain at most the prefix visible at entry. Retry the first unconfirmed range."""
         return self._drain(None, commit, max_samples, max_batches)
 
-    def _drain(self, owner, commit, max_samples, max_batches):
+    def _drain(self, owner, commit, max_samples, max_batches, *, local_prefix=None):
         if not callable(commit):
             raise TypeError("Expected an archive commit callback.")
         limit = self._archive_limit(max_samples)
@@ -566,6 +566,26 @@ class StreamingBuffer:
                 raise ValueError("Retry must allow the entire pending batch.")
             self._archiving = True
         try:
+            if local_prefix is not None:
+                # Only a local journal can collapse acknowledgements. Verify
+                # each bounded slice with the usual page and memory checks.
+                # A failed slice leaves the whole FIFO prefix protected.
+                stop, confirm = local_prefix
+                if (owner is None or self._archive_end is not None or
+                        not first < stop <= min(target, first+4*limit)):
+                    raise StreamConflict("Invalid local archive interval.")
+                batches = 0
+                for pos in range(first, stop, limit):
+                    _check()
+                    end = min(pos+limit, stop)
+                    with _buffers(self._group, self.archive_working_bytes(end-pos)):
+                        _detach(self, pos, end, self._archive_page, self._open)
+                    batches += 1
+                _check()
+                confirm(first, stop, batches)
+                with self._lock:
+                    self._archived = stop
+                return stop
             count = 0
             while first < target and (max_batches is None or count < max_batches):
                 _check()

@@ -79,6 +79,8 @@ class TaskResources:
     reserved_result_bytes: int = 0
     waiting_tasks: int = 0
     resuming_tasks: int = 0
+    reserved_disk_bytes: int = 0
+    reserved_files: int = 0
 
 
 def _check_task(task_id, dependencies, known):
@@ -250,7 +252,7 @@ class TaskManager:
 
     def _submit(self, task_id, work, dependencies=(), *, timeout=None, slots=1, memory_bytes=0,
                 request=None, workload="foreground", plan=None, min_slots=None, collect, start_wait=0.,
-                result_reserve_bytes=None, defer=False):
+                result_reserve_bytes=None, defer=False, input_bytes=0):
         if self._learning:
             if request is not None or plan is not None or min_slots is not None or slots != 1 or memory_bytes:
                 raise ValueError("An adaptive queue owns the placement plan.")
@@ -286,6 +288,12 @@ class TaskManager:
                     from ..resources.hardware import ExecutionPlan
                     if type(plan) is not ExecutionPlan or request is not None:
                         raise ValueError("Expected a single execution plan.")
+                    if input_bytes:
+                        # The durable stream loads one contiguous input after
+                        # admission. Keep the saved placement plan immutable.
+                        plan = replace(plan, options=tuple(
+                            replace(item, resources=replace(item.resources, memory_bytes=input_bytes))
+                            if item.resources.memory_bytes < input_bytes else item for item in plan.options))
                     plan = replace(plan, options=tuple(option for option in plan.options
                                                        if option.resources.slots <= width and
                                                        not option.resources.exceeds(self._group.limits)))
@@ -414,7 +422,9 @@ class TaskManager:
         return TaskResources(self.max_active, self._max_outstanding, len(self._active), len(self._jobs),
                              slots, reserved, usage, head if reason else None, reason,
                              len(self._results), self._retained, len(self._progress), self._reserved_results(),
-                             states.count("waiting"), states.count("resuming"))
+                             states.count("waiting"), states.count("resuming"),
+                             sum(r.admission.held.disk_bytes for r in self._active.values() if r.admission),
+                             sum(r.admission.held.files for r in self._active.values() if r.admission))
 
     def resource_report(self, task_id):
         """One of the most recent 256 completed managed jobs. Contains no payload."""
@@ -422,6 +432,8 @@ class TaskManager:
 
     def _release(self, task_id, job, status):
         if job.admission:
+            if job.admission.start is None:
+                self._group._host._withdraw(self, job.admission)
             if self._machine_waiter is job.admission:
                 self._machine_waiter = None
             self._reports[task_id] = job.admission.release(status)
@@ -579,6 +591,10 @@ class TaskManager:
                 if (head := self._ready_head()) is not None:
                     job = self._jobs[head]
                     job.admission.reason = "slots" if usage.used.slots == host.limits.slots else "policy"
+                    if job.admission.reason == "slots" and not self._results_block(
+                            job.memory_bytes, job.result_reserve_bytes):
+                        with host._lock:
+                            host._wait_turn(self, job.admission, job.admission.request, "slots")
                 return
         while free_slots > 0 and len(self._active) < self._pool_limit and (task_id := self._ready_head()) is not None:
             job = self._jobs[task_id]
@@ -599,7 +615,7 @@ class TaskManager:
                     if job.admission.machine_lease is not None:
                         self._machine_waiter = job.admission
                         break
-                    if self._learning or job.admission.reason == "machine_busy":
+                    if self._learning or job.admission.reason in ("machine_busy", "queue_turn"):
                         break
                     if self._active and self._sequence - job.order >= 32:
                         # Let existing workers drain for an older wide request.
@@ -793,6 +809,8 @@ class TaskManager:
         if self._closed:
             return
         self._closed = True
+        if self._group:
+            self._group._host._withdraw(self)
         for task in self._tasks.values():
             if task.status in (Status.PENDING, Status.RUNNING):
                 self.cancel(task.task_id)
@@ -817,4 +835,4 @@ class TaskManager:
 from .preview import LatestPreview, PreviewResult
 from .stream import BatchProcessor, TaskCompletion, TaskStream
 from .durable import DurableCompletion, DurableTaskStream
-from .stream_log import StreamCommitUnknown, StreamEntry
+from .stream_log import StreamCommitUnknown, StreamEntry, StreamInvalid, StreamOwnerBusy, StreamRecovery

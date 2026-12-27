@@ -23,7 +23,7 @@ from ..runtime.diagnostics import _phase
 from ..transport import _copy_verified
 from ..transport.cache import CachePolicy
 from ..transport.chunks import ChunkManifest, ChunkRef, ChunkResolver, ChunkStore, _ref
-from ..transport.disk import _checkpoint
+from ..transport.disk import _checkpoint, _task_io
 from ..transport.memory import _allocation, _hold_payload
 from . import writing
 from .catalog_io import Header, _PREFIX, _MAGIC, index_reader, read_manifests, check_limit
@@ -854,21 +854,69 @@ def _choose(path, backup, expected_id, catalog_limit):
         yield project, reason
 
 
+def _confirm_restore(destination, expected_id, inline_limit, storage_timeout, catalog_limit):
+    """Prove the published copy under its own lock, even if the source is gone."""
+    if (destination.is_symlink() or not destination.is_dir() or not has_catalog(destination)
+            or not (destination / "HEAD").is_file() or (destination / "HEAD").is_symlink()):
+        raise FileExistsError(destination)
+    with platform_storage.journal_lock(destination, timeout=storage_timeout):
+        try:
+            owner = SessionJournal._open_locked(destination, embedded=True, cleanup=False,
+                        inline_limit=inline_limit, storage_timeout=storage_timeout, catalog_limit=catalog_limit)
+        except ProjectConflict:
+            raise
+        except (ValueError, KeyError, IndexError, AttributeError) as error:
+            raise JournalInvalid("Restored project failed verification.") from error
+        with owner as journal:
+            index = journal._embedded
+            if index is None or index.file_id != expected_id or index.head != journal._head:
+                raise JournalPositionConflict("Restored project differs from the requested snapshot.")
+            _check_inventory(journal.app, index, exact=True)
+            report = index.report()
+            _checkpoint()
+        # A previous attempt may have lost the directory sync after the move.
+        try:
+            platform_storage.sync_directory(destination.parent)
+        except OSError as exc:
+            raise JournalCommitUnknown(None, operation="project_restore",
+                                       position=report["position"], cause=exc) from exc
+    return dict(report, source="existing", primary_error=None, embedded=True)
+
+
 def restore_project_file(path, target, *, expected_id, backup, inline_limit, storage_budget, storage_timeout,
-                         catalog_limit=None):
+                         catalog_limit=None, resume=False):
     check_limit(catalog_limit)
     destination = _destination(target)
-    if destination.exists() or destination.is_symlink():
-        raise FileExistsError(destination)
+    if type(resume) is not bool:
+        raise TypeError("Expected a boolean resume flag.")
+    if resume:
+        _validate_position(expected_id)
+    job = _task_io.get()
+    if job is not None and job.storage_budget is not None:
+        if storage_budget is not None and storage_budget is not job.storage_budget:
+            raise ValueError("Conflicting storage budgets for project recovery.")
+        storage_budget = job.storage_budget
     if inline_limit is not None and (type(inline_limit) is not int or inline_limit < 0):
         raise ValueError("Invalid history byte limit.")
     platform_storage._validate_timeout(storage_timeout)
+    if destination.exists() or destination.is_symlink():
+        if not resume:
+            raise FileExistsError(destination)
+        return _confirm_restore(destination, expected_id, inline_limit, storage_timeout, catalog_limit)
     with _phase("project_restore"), _choose(path, backup, expected_id, catalog_limit) as (project, reason):
         report = project.info()
         size = report["file_bytes"] + len(project._index.head)
-        with platform_storage.journal_lock(destination.parent, timeout=storage_timeout), \
-                _admit(storage_budget, destination.parent, size), TemporaryDirectory(
-                dir=destination.parent, prefix=".sc-restore-") as temp:
+        with ExitStack() as stack:
+            stack.enter_context(platform_storage.journal_lock(destination.parent, timeout=storage_timeout))
+            if destination.exists() or destination.is_symlink():
+                if not resume:
+                    raise FileExistsError(destination)
+                # Another restorer won. Do not nest parent and journal locks.
+                stack.close()
+                return _confirm_restore(destination, expected_id, inline_limit, storage_timeout, catalog_limit)
+            stack.enter_context(_admit(storage_budget, destination.parent, size))
+            temp = stack.enter_context(TemporaryDirectory(
+                dir=destination.parent, prefix=".sc-restore-"))
             stage = Path(temp)
             _unpack(project, stage, inline_limit, storage_timeout, catalog_limit)
             if destination.exists() or destination.is_symlink():

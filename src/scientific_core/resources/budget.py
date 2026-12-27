@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from math import isfinite
 from threading import Condition
 from time import monotonic
-from weakref import WeakSet
+from weakref import WeakKeyDictionary, WeakSet
 
 from ..identity.keys import _check_identifier
 from ..lifecycle import ScopeClosed
@@ -92,6 +92,27 @@ class ResourceUsage:
     retained_bytes: int = 0
     history_bytes: int = 0
     reclaimed_buffer_bytes: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class QueueUsage:
+    """Local contention only. A waiting turn holds no CPU, RAM or storage."""
+    waiting: int
+    memory_waiters: int
+    disk_waiters: int
+    slot_waiters: int
+    handoffs: int
+    expired: int
+    oldest_seconds: float
+
+
+@dataclass(slots=True)
+class _Turn:
+    owner: int
+    request: Resources
+    reason: str
+    since: float
+    touched: float
 
 
 class _ResultCharge:
@@ -188,6 +209,10 @@ class ResourceHost:
             raise ValueError("Host limits exceed or conflict with the transport budgets.")
         self._limits, self._memory, self._disk, self._transfers = limits, memory, disk, transfers
         self._lock = memory._lock
+        # A poll-driven client can disappear without closing its queue. Never
+        # keep it alive or let it hold an idle handoff indefinitely.
+        self._queue_turns = WeakKeyDictionary()
+        self._handoffs = self._expired_turns = 0
         self._cpu_change = Condition(self._lock)
         self._returns = {}
         self._controller = Controller(limits.slots, policy)
@@ -320,6 +345,76 @@ class ResourceHost:
     def recording_usage(self):
         """Snapshot shared recorder demand and publication concurrency without scanning files."""
         return self._recordings.usage()
+
+    def _expire_turns(self, now):
+        for queue, turn in tuple(self._queue_turns.items()):
+            if now - turn.touched >= .1:
+                del self._queue_turns[queue]
+                self._expired_turns += 1
+
+    def queue_usage(self):
+        """Snapshot fair turns across the independent managers of this host."""
+        with self._lock:
+            now = monotonic()
+            self._expire_turns(now)
+            turns = tuple(self._queue_turns.values())
+            return QueueUsage(len(turns), sum(t.reason == "memory_bytes" for t in turns),
+                              sum(t.reason in ("disk_bytes", "files") for t in turns),
+                              sum(t.reason == "slots" for t in turns), self._handoffs,
+                              self._expired_turns, max((now - t.since for t in turns), default=0.))
+
+    def _withdraw(self, queue, admission=None):
+        with self._lock:
+            turn = self._queue_turns.get(queue)
+            if turn is not None and (admission is None or turn.owner == id(admission)):
+                del self._queue_turns[queue]
+
+    def _wait_turn(self, queue, admission, request, reason):
+        # Called under the host lock. Do not register a queue waiting on its
+        # own workers, results or private limit. Only shared pressure matters.
+        if reason not in ("slots", "memory_bytes", "disk_bytes", "files"):
+            return
+        group = admission.group
+        need = getattr(request, reason)
+        local = getattr(group._used, reason) + (group._retained if reason == "memory_bytes" else 0)
+        if not need or local + need > getattr(group.limits, reason):
+            return
+        now = monotonic()
+        turn = self._queue_turns.get(queue)
+        if turn is None:
+            self._queue_turns[queue] = _Turn(id(admission), request, reason, now, now)
+        elif turn.owner == id(admission):
+            turn.request, turn.reason, turn.touched = request, reason, now
+
+    def _admit_queue(self, queue, admission, request):
+        """Give older peers the next overlapping grant. Never sleep under a ledger lock."""
+        group, workload = admission.group, admission.workload
+        if queue is None:
+            return self._admit(group, request, workload)
+        with self._lock:
+            if self._queue_turns:
+                self._expire_turns(monotonic())
+                if workload not in ("acquisition", "interactive"):
+                    for peer, turn in self._queue_turns.items():
+                        if peer is queue:
+                            break
+                        key = turn.reason
+                        demand = getattr(request, key)
+                        if not demand:
+                            continue
+                        used = getattr(self._used, key) + (self._retained if key == "memory_bytes" else 0)
+                        room = getattr(self.limits, key) - used
+                        if demand <= room < demand + getattr(turn.request, key):
+                            self._wait_turn(queue, admission, request, key)
+                            self._deny("queue_turn")
+            try:
+                decision = self._admit(group, request, workload)
+            except ResourceBusy as error:
+                self._wait_turn(queue, admission, request, error.resource)
+                raise
+            if self._queue_turns.pop(queue, None) is not None:
+                self._handoffs += 1
+            return decision
 
     def _capacity(self, path):
         """Bytes still admissible after reclaiming idle data, under the memory lock."""
@@ -610,6 +705,24 @@ class ResourceGroup:
         admission = Admission(self, request, workload, None, min_slots)
         return self._calls.run(admission, work, timeout, cancelled, admission_timeout)
 
+    def recover_project_file(self, path, target, *, expected_id, memory_bytes, backup=None,
+                             inline_limit=None, catalog_limit=None, storage_timeout=0.,
+                             admission_timeout=0., cancelled=None):
+        """Restore or confirm a pinned portable snapshot under this group's RAM and storage budgets."""
+        from ..sdk import Application
+        if type(memory_bytes) is not int or memory_bytes < 384:
+            raise ValueError("Streaming recovery needs at least 384 bytes of working memory.")
+
+        def recover(ctx):
+            ctx.checkpoint()
+            return Application.restore_project_file(
+                path, target, expected_id=expected_id, backup=backup, resume=True,
+                storage_budget=self.storage_budget, storage_timeout=storage_timeout,
+                inline_limit=inline_limit, catalog_limit=catalog_limit)
+
+        return self.run(recover, request=Resources(1, memory_bytes), workload="persistence",
+                        admission_timeout=admission_timeout, cancelled=cancelled)
+
     def run_blocks(self, count, compute, accept, *, request, transfer=None, start=0, block_size=None,
                    max_items=128, target_ms=4., workload="batch", min_slots=None,
                    admission_timeout=0., timeout=None, cancelled=None):
@@ -666,6 +779,8 @@ class ResourceGroup:
         with self._scope._guard():
             branch = self.child(limits)
             try:
+                if branch.machine is not None:
+                    branch.machine._attach_queue(branch._scope)
                 if type(max_outstanding) is str and max_outstanding == "auto":
                     max_outstanding = max(256, branch.limits.slots)
                 manager = TaskManager.from_history(history, max_active=branch.limits.slots,

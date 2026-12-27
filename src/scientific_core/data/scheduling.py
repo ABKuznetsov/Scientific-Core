@@ -51,6 +51,7 @@ class _Request:
     resources: Resources
     minimum: int = 1
     refine: bool = False
+    local_stop: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +106,8 @@ class StreamScheduler:
         self._closed = False
         self._compression = None
         self._lane = None
+        self._local_log = None
+        self._archive_deadline = None
         self._ingress = ring.archive_working_bytes()//2 * pending_packets
         _validate(archive_request, ring._group.limits)
         if archive_request.slots != 1:
@@ -355,6 +358,33 @@ class StreamScheduler:
                 self._host._lock.release()
         return self._group.pressure
 
+    def _archive_width(self):
+        if self._local_log is None:
+            return 1
+        return self._group.machine._archive_width(self._lane.commit_seconds)
+
+    def _pack_archive(self, stats, order, completed):
+        # Give already journalled input a turn before publishing the local
+        # frontier. Never wait for the producer, a reader or a failed job.
+        if (self._local_log is None or "archive" not in order or self._catch_up
+                or "ingest" in self._paused or "ingest" in self._waiting
+                or self._lane.blocked):
+            return
+        width = self._archive_width()
+        if width == 1 or stats.archive_backlog >= self._batch*width:
+            return
+        # The owner feeds one interval before collecting the previous job.
+        # Allow one poll to discover a following interval (possibly a gap).
+        more = ("ingest" in order or "ingest" in self._running or
+                (self._accepted < self._local_log.state.registered
+                 and any(event.role == "ingest" for event in completed)))
+        if more:
+            now = monotonic()
+            if self._archive_deadline is None:
+                self._archive_deadline = now + .032
+            if now < self._archive_deadline:
+                order.remove("archive")
+
     def _archive_job(self, stats):
         available = self._available() - self._archive.memory_bytes
         size = min(self._batch, stats.archive_backlog, available//self._per_sample)
@@ -371,7 +401,10 @@ class StreamScheduler:
             return None
         size = retry or size
         grant = replace(self._archive, memory_bytes=self._archive.memory_bytes + size*self._per_sample)
-        return _Request(stats.archived, size, grant)
+        # Snapshot the verified extent, not the policy. A freshly reopened
+        # owner may only learn of a competing writer during this admission.
+        stop = stats.stop if not retry and self._local_log is not None else None
+        return _Request(stats.archived, size, grant, local_stop=stop)
 
     def _execute(self, ctx, role, job, preview):
         ring = self._ring
@@ -391,7 +424,12 @@ class StreamScheduler:
                 return busy.resource
             return _Output(first, end)
         if role == "archive":
-            stop = ring._drain(self, self._commit, job.work, 1)
+            prefix = None
+            if job.local_stop is not None and job.local_stop > job.ticket + job.work:
+                stop = min(job.local_stop, job.ticket + job.work*self._archive_width())
+                if stop > job.ticket + job.work:
+                    prefix = (stop, self._local_log.confirm_prefix)
+            stop = ring._drain(self, self._commit, job.work, 1, local_prefix=prefix)
             return _Output(job.ticket, stop)
         if role == "compute" and type(job.work) is StreamChain:
             result = job.work.run()
@@ -579,6 +617,7 @@ class StreamScheduler:
         for role in self._paused:
             self._waiting[role] = "failed"
         order = self._plan(stats, limit)
+        self._pack_archive(stats, order, completed)
         if self._lane is not None:
             self._lane.ready(False, bool(order))
         if not self._pressure and order and len(order) > self._free_slots():
@@ -623,6 +662,8 @@ class StreamScheduler:
                 # Keep one admission available to the producer on multi-slot hosts.
                 width = min(width, max(job.minimum, 1 if constrained else free-1))
             if self._start(role, job, preview, width):
+                if role == "archive":
+                    self._archive_deadline = None
                 self._age[role] = 0
                 for other in set(order) - self._running.keys():
                     self._age[other] = min(8, self._age[other]+1)
@@ -643,6 +684,7 @@ class StreamScheduler:
         self._packets.clear()
         self._running.clear()
         self._commit = None
+        self._local_log = None
         self._compression = None
         with self._ring._lock:
             self._ring._scheduler = None

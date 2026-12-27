@@ -1,15 +1,17 @@
 """Bounded volatile input for one durable recorder. The journal owns receipts."""
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import Context
 from dataclasses import dataclass, replace
 from math import ceil
 from threading import Condition, Event, Lock, Thread, TIMEOUT_MAX
+from time import perf_counter_ns
 
 from ..lifecycle import ScopeClosed, _check_shutdown
 from ..resources import MachineError, ResourceBusy, Resources, StorageQuotaExceeded
 from ..resources.policy import monotonic
 from ..resources.recording_memory import _SourceMinimum
+from ..runtime.diagnostics import _counters, _phase, _queued_trace, _worker_trace
 from .record_log import RecordingCorrupt, RecordingIOError
 from .streams import StreamConflict, StreamGap, _position
 
@@ -264,10 +266,12 @@ class _Ingress:
         self.pending = deque()
         self.peak = self.size = self.refusals = 0
         self.waiting = self.failure = None
+        self._last_flush = None
         self.changed = Condition()
         self.source = Lock()
         self.stop = Event()
-        self.worker = Thread(target=self._loop, name="scientific-core-ingress", daemon=True)
+        self.worker = Thread(target=self._traced_loop, args=(_queued_trace(),),
+                             name="scientific-core-ingress", daemon=True)
         scope = run._group._scope
         with scope._guard():
             scope.on_stop(self._stop)
@@ -467,17 +471,18 @@ class _Ingress:
             self.failure = None
             self.changed.notify_all()
 
-    def _write_head(self, ctx):
+    def _write_head(self, limit):
         with self.changed:
             if not self.pending or self.stop.is_set():
-                return False
+                return 0
             row = self.pending[0]
+            following = tuple(self.pending[i] for i in range(1, min(limit, len(self.pending))))
             self.waiting = None
             if self.depth:
                 self.depth.started = monotonic()
         # Include the in-flight packet in capacity until the durable receipt.
         try:
-            self.run._write_packed(*row, write_timeout=.004)
+            end = self.run._write_packed(*row, write_timeout=.004, following=following)
         except BaseException:
             with self.changed:
                 if self.depth:
@@ -486,11 +491,98 @@ class _Ingress:
         with self.changed:
             if self.depth:
                 self.depth.written()
-            self.pending.popleft()
-            self.size -= len(row[2])
-            self.registered = row[1]
+            count = 0
+            while self.registered < end:
+                _, self.registered, payload = self.pending.popleft()
+                self.size -= len(payload)
+                count += 1
+            self._last_flush = monotonic()
             self.changed.notify_all()
-        return True
+        return count
+
+    def _pace(self):
+        # Spend only the unused part of the interval since publication.
+        # One wait per successful flush, never per retry. No UARM grant,
+        # writer or journal lock is held. A burst can wake the writer early.
+        machine = self.run._group.machine
+        last, self._last_flush = self._last_flush, None
+        if last is None or machine is None or self.slot > 64 << 10:
+            return
+        lane = self.run._lane
+        gap = machine._write_spacing(lane.commit_seconds)
+        if not gap or lane.blocked or getattr(self.run._log, "_claim", None):
+            return
+        target = min(4, 1 + (64 << 10) // self.slot)
+        with self.changed:
+            def ready():
+                return (self.stop.is_set() or lane.blocked or len(self.pending) >= target
+                        or len(self.pending) * 4 >= self.capacity * 3)
+
+            delay = last + gap - monotonic()
+            if delay > 0 and not ready():
+                with _phase("recording_pace"):
+                    self.changed.wait_for(ready, delay)
+
+    def _drain_limit(self):
+        # Snapshot ready packets without holding the ingress lock during admission.
+        with self.changed:
+            depth, capacity = len(self.pending), self.capacity
+        machine = self.run._group.machine
+        _, waiting, protected = machine._contention() if machine else (False, False, False)
+        if protected or (machine and machine._pressure()):
+            return 2, .004
+        if depth >= 2 and depth * 2 >= capacity:
+            # Amortize admission while the producer is outrunning the disk.
+            return (4, .008) if waiting else (8, .012)
+        return (4, .004) if waiting else (8, .004)
+
+    def _traced_loop(self, trace):
+        # Propagate diagnostics only, never the opening task's context.
+        with _worker_trace(trace):
+            self._loop()
+
+    def _drain(self, packets, quantum):
+        with self.changed:
+            # Never reserve codec scratch for a future, unreceived packet.
+            limit = min(packets, len(self.pending), 4, 1 + (64 << 10) // self.slot)
+        if not limit:
+            return
+        log = self.run._log
+        scratch = nullcontext()
+        if getattr(log, "_claim", None):
+            limit = 1
+        if limit > 1 and getattr(log, "_compression", None) == "auto":
+            # The first codec buffer is already funded. Additional compressed
+            # frames can coexist until the atomic head has been published.
+            try:
+                scratch = self.run._group.reserve(Resources(memory_bytes=(limit-1)*self.slot))
+            except ResourceBusy:
+                limit = 1
+
+        remaining = packets
+        def consume(ctx):
+            nonlocal remaining
+            if remaining == packets and metrics is not None:
+                metrics.queue_ns += perf_counter_ns() - started
+            if not remaining:
+                return False
+            # A protected peer may have appeared during admission. Finish
+            # one atomic prefix, then return the slot before starting another.
+            if remaining < packets and self.run._group.machine is not None:
+                if self.run._group.machine._contention()[2]:
+                    return False
+            count = self._write_head(min(remaining, limit))
+            if metrics is not None:
+                metrics.batch_requests += count
+            remaining -= count
+            return bool(count)
+
+        with scratch, _phase("recording_drain"):
+            metrics = _counters()
+            started = perf_counter_ns()
+            self.run._group.drain_acquisition(
+                consume, request=Resources(1), admission_timeout=.05, max_packets=packets,
+                quantum=quantum, cancelled=self.stop.is_set)
 
     def _loop(self):
         while True:
@@ -509,9 +601,11 @@ class _Ingress:
                 if self.stop.is_set():
                     return
             try:
-                self.run._group.drain_acquisition(
-                    self._write_head, request=Resources(1), admission_timeout=.05,
-                    cancelled=self.stop.is_set)
+                self._pace()
+                if self.stop.is_set():
+                    return
+                packets, quantum = self._drain_limit()
+                self._drain(packets, quantum)
             except ResourceBusy as exc:
                 with self.changed:
                     self.waiting = exc.resource

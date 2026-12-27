@@ -150,9 +150,11 @@ class _Registration:
             _invalid()
         return state
 
-    def append(self, first, stop, reason, payload, *, write_timeout=None, observation=None):
+    def append(self, first, stop, reason, payload, *, write_timeout=None, observation=None,
+               following=()):
         digest = _checksum(first, stop, reason, payload)
         row = first, stop, reason, payload, digest
+        tail = tuple((a, b, None, data, _checksum(a, b, None, data)) for a, b, data in following)
         with self._lane.admission(write_timeout, _active.get()) as admission:
             while True:
                 # Replays and backpressure never queue behind an unrelated
@@ -175,13 +177,42 @@ class _Registration:
                                 new = self._prepare_append(current, row)
                                 if new is None:
                                     return stop
-                            self._commit_state(new, row, observation=observation)
+                            # The owner may advance the archive or seal the segment
+                            # between inspection and admission. Select the prefix now.
+                            extra = ()
+                            if tail:
+                                new, extra = self._extend_input(new, row, tail)
+                            if extra:
+                                stop = new.registered
+                                if observation:
+                                    observation = (observation[0], stop-first, observation[2], 1+len(extra))
+                                self._commit_state(new, row, observation=observation, following=extra)
+                            else:
+                                self._commit_state(new, row, observation=observation)
                     finally:
                         self._lock.release()
                 if (metrics := _counters()) is not None:
-                    metrics.written_blocks += 1
-                    metrics.written_bytes += len(payload)
+                    metrics.written_blocks += 1 + len(extra)
+                    metrics.written_bytes += len(payload) + sum(len(r[3]) for r in extra)
                 return stop
+
+    def _extend_input(self, state, row, tail):
+        # Only the FIFO owner supplies consecutive, immutable rows. Never
+        # refuse a valid head because a later packet needs more headroom.
+        count = 0
+        room = self._lane.max_samples
+        for item in self._same_segment(row, tail):
+            first, stop, _, payload, _ = item
+            if first != state.registered:
+                raise StreamGap(state.registered, first)
+            if (room is not None and stop - state.archived > room) or len(payload) > self.limit-state.stored:
+                break
+            state = self._prepare_append(state, item)
+            count += 1
+        return state, tail[:count]
+
+    def _same_segment(self, row, tail):
+        return tail
 
     def _prepare_append(self, state, row):
         first, stop, reason, payload, digest = row
@@ -234,6 +265,8 @@ class _Registration:
                 if sink is not None and sink(batch) is not True:
                     raise RecordingIOError("unconfirmed")
                 self.confirm(batch.first, batch.stop, external=sink is not None)
+                if (metrics := _counters()) is not None:
+                    metrics.batch_requests += 1
             except BaseException:
                 if sink is not None and (metrics := _counters()) is not None:
                     metrics.commit_unknown += 1
@@ -245,6 +278,17 @@ class _Registration:
             if first != state.archived or external and state.pending != stop:
                 raise StreamConflict("Archive confirmation does not match the outstanding delivery.")
             self._publish(replace(state, archived=self._skip_losses(stop), pending=None))
+
+    def confirm_prefix(self, first, stop, batches):
+        """Only for verified FIFO ranges backed by this local journal."""
+        with _phase("recording_archive"):
+            with self._access() as state:
+                if (self._external or state.pending is not None or first != state.archived
+                        or not first < stop <= state.registered):
+                    raise StreamConflict("Unexpected local archive prefix.")
+                self._publish(replace(state, archived=self._skip_losses(stop)))
+            if (metrics := _counters()) is not None:
+                metrics.batch_requests += batches
 
 
 class _Log(_Registration):
@@ -308,7 +352,8 @@ class _Log(_Registration):
         try:
             yield
             committing = True
-            self.db.execute("COMMIT")
+            with _phase("recording_sqlite_commit"):
+                self.db.execute("COMMIT")
         except BaseException:
             if self.db.in_transaction:
                 try:
@@ -327,10 +372,10 @@ class _Log(_Registration):
         self.db.execute("INSERT OR REPLACE INTO frontier VALUES (1,?,?,?)",
                         (self._profile, data, proof))
 
-    def _store(self, state, row=None):
+    def _store(self, state, row=None, *, following=()):
         with self._transaction():
             if row:
-                self.db.execute("INSERT INTO packets VALUES (?,?,?,?,?)", row)
+                self.db.executemany("INSERT INTO packets VALUES (?,?,?,?,?)", (row, *following))
             self._save(state)
         self.state = state
 

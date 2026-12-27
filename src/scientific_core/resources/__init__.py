@@ -1,11 +1,11 @@
 """Experimental public SDK for local adaptive resource management."""
-from .budget import ResourceBusy, AdmissionTimeout, ResourceGroup, ResourceHost, Resources, ResourceUsage, Reservation
+from .budget import ResourceBusy, AdmissionTimeout, ResourceGroup, ResourceHost, Resources, ResourceUsage, QueueUsage, Reservation
 from .recording_queues import RecordingQueueStatus, RecordingUsage, RecordingWindow
 from .frames import FramePacer, FrameTiming, FrameRates
 from .policy import Decision, Policy, Telemetry, TelemetryProvider
 from .acoustics import AcousticBudget, AcousticStatus
 from .telemetry import LocalTelemetry, SystemTelemetry
-from .machine import MachineBudget, MachineUsage, MachineError, MachineProfileConflict, MachineDecision
+from .machine import MachineBudget, MachineUsage, MachineQueueUsage, MachineError, MachineProfileConflict, MachineDecision
 from .guidance import Temperature, SensorStatus, Trend, ThermalForecast
 from .sustained import ThermalPoint, ThermalProfile, ThermalResponse, SustainedLoad
 from .learning import Continuation

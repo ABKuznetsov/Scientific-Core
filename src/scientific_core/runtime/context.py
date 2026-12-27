@@ -15,6 +15,10 @@ from .diagnostics import _current
 _active = ContextVar("scientific_execution", default=None)
 
 
+class ExecutionTimeout(TimeoutError):
+    """The cooperative execution deadline expired, independently of any I/O."""
+
+
 class ExecutionContext:
     def __init__(self, *, cancelled=None, timeout=None, progress=None, diagnostic=None, partial=None, parent=None, slots=None):
         if timeout is not None and (not isfinite(timeout) or timeout < 0):
@@ -257,7 +261,7 @@ class ExecutionContext:
         if self._cancelled is not None and self._cancelled():
             raise CancelledError("Execution cancelled.")
         if self.remaining == 0:
-            raise TimeoutError("Execution deadline exceeded.")
+            raise ExecutionTimeout("Execution deadline exceeded.")
         if (self._io is not None and getattr(self._io, "admission", None) is not None
                 and self._io.admission.cpu_state == "aborted"):
             raise RuntimeError("A failed CPU handoff cannot publish a result.")

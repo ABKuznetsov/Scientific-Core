@@ -1,5 +1,5 @@
 """Admission across trusted local schedulers. No daemon or process control."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from collections import deque
 from contextvars import Context
 from dataclasses import asdict, dataclass, replace
@@ -12,8 +12,11 @@ from pathlib import Path
 import stat
 import sys
 from threading import Lock, Thread
+from time import perf_counter, perf_counter_ns
+from weakref import ref
 
 from .. import platform_resources
+from . import _signals
 from ..platform_storage import file_lock
 from ..runtime.diagnostics import _phase
 from .budget import Resources, ResourceBusy
@@ -33,9 +36,17 @@ _START_WINDOW = 3.
 _CONTENDED_INTERVAL = .025
 _CONTENDED_WINDOW = .5
 _MAX_PASSES = 3
+_SERVICE_WINDOW = .050
+_TURN_LIFETIME = 2.
 # Unlabelled v1 clients keep their relative order within the ordinary lane.
 _LANES = {"acquisition": 0, "interactive": 1, "persistence": 2}
 _ORDINARY = 3
+
+
+def _protected(hint, now):
+    # Only for a reconciled, eligible ticket. Legacy turns without a vector
+    # retain the old pass counter. The clock never grants a resource.
+    return hint[2] >= _MAX_PASSES or (hint[3] is not None and now >= hint[0] + _SERVICE_WINDOW)
 
 
 class MachineError(RuntimeError):
@@ -70,6 +81,32 @@ class MachineUsage:
     resuming: int = 0
     acquisition_waiting: int = 0
     startup_phase: str = "cold"
+
+
+@dataclass(frozen=True, slots=True)
+class MachineQueueUsage:
+    """A reconciled snapshot of the shared grants and overlapping capacity deficits."""
+    automatic: bool
+    limits: Resources
+    used: Resources
+    slot_limit: int
+    active: int
+    parked: int
+    resuming: int
+    waiting: int
+    dormant: int
+    limited: int
+    protected: int
+    acquisition_waiting: int
+    slot_waiters: int
+    memory_waiters: int
+    disk_waiters: int
+    transfer_waiters: int
+    unit_waiters: int
+    unknown_waiters: int
+    compute_waiting: int = 0
+    compute_protected: int = 0
+    service_seconds: float = _SERVICE_WINDOW
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +210,9 @@ class MachineBudget:
                          if provider is None else provider)
         self._sampling = Lock()
         self._transactions = Lock()
+        self._queue_owners = set()
+        self._lock_files = {}
+        self._page_ref = None
         self._last = None
         self._probed = None
         self._pending_sample = False
@@ -180,6 +220,10 @@ class MachineBudget:
         self._contended_until = 0.
         self._signal = None
         self._width_hint = None
+        self._queue_hint = None
+        self._disk_hint = None
+        self._compute_hint = None
+        self._publish_seconds = 0.
         self._history = deque(maxlen=256)
 
     def history(self, *, limit=256):
@@ -234,9 +278,12 @@ class MachineBudget:
 
     def _ensure_directory(self):
         path = self._directory
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self._automatic:
+        try:
             info = path.lstat()
+        except FileNotFoundError:
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            info = path.lstat()
+        if self._automatic:
             if not stat.S_ISDIR(info.st_mode) or getattr(path, "is_junction", lambda: False)():
                 raise MachineError("The automatic budget requires a private directory.")
             if os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
@@ -247,6 +294,38 @@ class MachineBudget:
         signal = self._signal
         if signal is not None and 0 <= monotonic() - signal[0] <= self._age:
             return signal[1]
+
+    def _contention(self):
+        """Short-lived hints for scheduling only. Never authorize a grant from this snapshot."""
+        hint = self._queue_hint
+        if hint is None or not 0 <= monotonic() - hint[0] <= .05:
+            return False, False, False
+        return hint[1:]
+
+    def _archive_width(self, write_seconds):
+        """Bound local metadata work. This hint never authorizes a grant."""
+        hint = self._disk_hint
+        if hint is not None and 0 <= monotonic() - hint <= .25:
+            return 4
+        if self._pressure() == "io" or write_seconds >= .008:
+            return 4
+        if write_seconds >= .002 or self._contention()[1]:
+            return 2
+        return 1
+
+    def _write_spacing(self, write_seconds):
+        """Minimum gap after a successful partial ingress flush, in seconds."""
+        now = monotonic()
+        hint = self._compute_hint
+        pending = hint is not None and 0 <= now - hint[0] <= _SERVICE_WINDOW
+        disk = self._disk_hint is not None and 0 <= now - self._disk_hint <= .25
+        if pending and now >= hint[1]:
+            return min(.008, max(.004, write_seconds))
+        if self._pressure() == "io" or (disk and write_seconds >= .008):
+            return .004
+        if pending or (disk and write_seconds >= .002):
+            return min(.004, max(.001, .5 * write_seconds))
+        return 0.
 
     def _recommended_slots(self, held, interactive):
         # A worker may consult only the last committed sample of its owner.
@@ -408,18 +487,102 @@ class MachineBudget:
             state.pop("contended_until", None)
         _observe(state, self._recovery)
 
-    def _lease(self, index, *, existing=False):
-        return file_lock(self._directory / f"lease-{index}.lock", _existing=existing, _pass_fd=True)
+    def _attach_queue(self, scope):
+        # Windows denies delete sharing on these opens. A POSIX path could
+        # instead refer to another inode on the next transaction.
+        if os.name == "nt":
+            key = id(scope)
+            with self._transactions:
+                self._queue_owners.add(key)
+            try:
+                scope.defer(lambda: self._detach_queue(key))
+            except BaseException:
+                self._detach_queue(key)
+                raise
+
+    def _detach_queue(self, key):
+        if os.name != "nt":
+            return
+        with self._transactions:
+            if key not in self._queue_owners:
+                return
+            self._queue_owners.remove(key)
+            if not self._queue_owners:
+                with ExitStack() as stack:
+                    while self._lock_files:
+                        stack.callback(self._lock_files.popitem()[1].close)
 
     @contextmanager
-    def _ledger(self, claim=None, *, reset_model=False):
+    def _probe_lock(self, path, *, existing=False):
+        # Called only under _transactions. Reuse the open file, never the
+        # lock or an earlier liveness decision. One gate and up to 8 probes.
+        files = self._lock_files
+        if not self._queue_owners or (path not in files and len(files) >= 9):
+            with file_lock(path, _existing=existing):
+                yield
+            return
+        from ..platform_storage._windows import lock
+        with _phase("machine_lock_reuse" if path in files else "machine_lock_open"):
+            stream = files.get(path)
+            if stream is None:
+                stream = files[path] = path.open("r+b" if existing else "a+b", buffering=0)
+        try:
+            with lock(stream, False, False):
+                yield
+        except BlockingIOError:
+            raise
+        except BaseException:
+            files.pop(path).close()
+            raise
+
+    def _lease_live(self, index):
+        path = self._directory / f"lease-{index}.lock"
+        if os.name == "posix":
+            # Keep the gate short. Use a fresh descriptor and the same flock
+            # as file_lock, without allocating a buffered file for each probe.
+            import fcntl
+            fd = os.open(path, os.O_RDWR)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                return False
+            finally:
+                os.close(fd)
+        try:
+            with self._probe_lock(path, existing=True):
+                return False
+        except BlockingIOError:
+            return True
+
+    def _lease(self, index):
+        path = self._directory / f"lease-{index}.lock"
+        # The admission owns its OS lease until release or process death.
+        return file_lock(path, _pass_fd=True)
+
+    def _subscribe(self, admission):
+        # A group owns the mapping. The machine cache cannot extend its life.
+        calls = admission.group._calls
+        if calls.page is None:
+            page = self._page_ref() if self._page_ref is not None else None
+            if page is None:
+                page = _signals.open_page(self._directory)
+                if page is not None:
+                    self._page_ref = ref(page)
+            # A failed optional mapping should not cause I/O on every poll.
+            calls.page = page if page is not None else False
+        return calls.page or None
+
+    @contextmanager
+    def _ledger(self, claim=None, *, reset_model=False, subscriber=None):
         if os.getpid() != self._pid:
             raise RuntimeError("Create the machine budget inside each independent process.")
         # Threads of one host serialize only the local accounting transaction.
         # A different process holding the directory gate still causes an immediate retry.
         with self._transactions:
             entry = None
-            with self._transaction(reset_model=reset_model) as current:
+            with self._transaction(reset_model=reset_model, subscriber=subscriber) as current:
                 state, used, now = current
                 before = state["checked"], state["cap"], state["reason"], state.get("acoustic_budget")
                 yield current
@@ -435,15 +598,21 @@ class MachineBudget:
                 self._history.append(entry)
 
     @contextmanager
-    def _transaction(self, *, reset_model=False):
+    def _transaction(self, *, reset_model=False, subscriber=None):
         self._ensure_directory()
-        gate = file_lock(self._directory / "admission.lock")
+        gate = self._probe_lock(self._directory / "admission.lock")
         try:
             with _phase("machine_gate"):
                 gate.__enter__()
         except BlockingIOError as exc:
             raise ResourceBusy("machine_busy") from exc
+        page = None
         try:
+            if subscriber is not None:
+                page = subscriber.machine_page = self._subscribe(subscriber)
+            elif self._page_ref is not None:
+                page = self._page_ref()
+            _signals.mark(page, True)
             path = self._directory / "machine-v1.json"
             try:
                 raw = path.read_bytes()
@@ -466,6 +635,11 @@ class MachineBudget:
                 if not sep or sha256(body).hexdigest().encode() != digest:
                     raise ValueError("Invalid machine ledger checksum.")
                 state = json.loads(body)
+            if subscriber is not None and page is not None:
+                # Sample BEFORE checking the OS locks. A release racing the
+                # check must either free capacity or change a watched byte.
+                if state["records"] and subscriber.plan is None:
+                    subscriber.machine_before = page[:]
             live = []
             used = Resources()
             # A paused owner keeps its lock indefinitely. Only an unlocked
@@ -478,11 +652,10 @@ class MachineBudget:
                         raise ValueError("Invalid machine lease.")
                     seen.add(index)
                     try:
-                        with self._lease(index, existing=True):
-                            pass
+                        held = self._lease_live(index)
                     except FileNotFoundError as error:
                         raise MachineError("Missing machine lease file.") from error
-                    except BlockingIOError:
+                    if held:
                         live.append(record)
                         if grant is not None:
                             used = used._change(_unpack(grant), 1)
@@ -541,10 +714,13 @@ class MachineBudget:
             body = json.dumps(state, separators=(",", ":"), allow_nan=False).encode()
             data = sha256(body).hexdigest().encode() + b"\n" + body
             if raw != data:
-                pending = path.with_suffix(".tmp")
-                if pending.write_bytes(data) != len(data):
-                    raise OSError("Incomplete machine ledger.")
-                os.replace(pending, path)
+                with _phase("machine_publish"):
+                    started = perf_counter()
+                    pending = path.with_suffix(".tmp")
+                    if pending.write_bytes(data) != len(data):
+                        raise OSError("Incomplete machine ledger.")
+                    os.replace(pending, path)
+                    self._publish_seconds = .75 * self._publish_seconds + .25 * (perf_counter() - started)
             # A modest background load can reduce headroom without constituting
             # a pressure alert. Do not pause compression or prefetch in that case.
             self._ramp_until = state.get("ramp_until", 0.) if self._automatic else 0.
@@ -558,8 +734,35 @@ class MachineBudget:
             total = sum(grant[0] for _, grant, _, _ in state["records"] if grant)
             self._width_hint = ((state["stamp"], total, state["cap"], sustained._limit(state, 1))
                                 if state["stamp"] is not None else None)
+            turns = state.get("turns", {})
+            waiting = self._waiting(state, now) if turns else ()
+            due = None
+            recording = protected = disk = False
+            for record in waiting:
+                hint = turns.get(str(record[0]))
+                if hint is None:
+                    continue
+                recording |= hint[1] == _LANES["acquisition"]
+                protected |= _protected(hint, now)
+                if hint[3]:
+                    disk |= bool(hint[3][2])
+                    # Include CPU/RAM-only budgets. A computation can issue
+                    # journal writes without reserving temporary disk space.
+                    if hint[1] == _ORDINARY:
+                        deadline = now if hint[2] >= _MAX_PASSES else hint[0] + _SERVICE_WINDOW
+                        if due is None or deadline < due:
+                            due = deadline
+            self._queue_hint = (now, recording, bool(waiting), protected)
+            self._compute_hint = (now, due) if due is not None else None
+            # Use only already validated lease records. Automatic CPU/RAM
+            # profiles omit disk bytes and can still react to measured writes.
+            if disk or any(r[1] and r[1][2] for r in state["records"]):
+                self._disk_hint = now
         finally:
-            gate.__exit__(None, None, None)
+            try:
+                _signals.mark(page, False)
+            finally:
+                gate.__exit__(None, None, None)
 
     @staticmethod
     def _validate_turns(state, live):
@@ -595,35 +798,94 @@ class MachineBudget:
 
     def _waiting(self, state, now):
         # A dormant queue can lose its turn, never an active grant.
-        return [r for r in state["records"] if r[1] is None and 0 <= now-r[2] <= 2.
+        return [r for r in state["records"] if r[1] is None and 0 <= now-r[2] <= _TURN_LIFETIME
                 and r[3] <= state["cap"]]
 
-    def _turn(self, state, waiting, index, lane, remaining, total):
-        """Prefer ingress, then the UI and storage. Bound bypass of the oldest eligible turn."""
-        if not waiting:
+    def _competes(self, minimum, hint, remaining, total, request):
+        # A shortage that existed *before* this grant matters only if the
+        # newcomer needs some of that same resource. Keep legacy turns exclusive.
+        if minimum > remaining or not hint or hint[3] is None:
             return True
+        wanted = hint[3]
+        for needed, taken, after, cap in zip(wanted[1:6], request._values()[1:],
+                                             total._values()[1:], self.limits._values()[1:]):
+            if taken and after + needed > cap:
+                return True
+        if request.units and wanted[6]:
+            adding, allocated, ceilings = dict(request.units), dict(total.units), dict(self.limits.units)
+            for name, count in wanted[6]:
+                if name in adding and allocated[name] + count > ceilings[name]:
+                    return True
+        return False
+
+    def _turn(self, state, waiting, index, lane, remaining, total, request, now):
+        """Return a blocker or the competing tickets to age after local admission."""
+        if not waiting:
+            return None, ()
         turns = state.get("turns", {})
-
-        def rank(record):
+        own = turns.get(str(index))
+        priority = -1 if own and _protected(own, now) and any(r[0] == index for r in waiting) else lane
+        older = True
+        passed = []
+        for record in waiting:
+            if record[0] == index:
+                older = False
+                continue
             hint = turns.get(str(record[0]))
-            return hint[1] if hint else _ORDINARY
+            rank = (-1 if _protected(hint, now) else hint[1]) if hint else _ORDINARY
+            if not older and rank >= priority:
+                continue
+            if not self._competes(record[3], hint, remaining, total, request):
+                continue
+            if rank <= priority:
+                return record[0], ()
+            passed.append(record)
+        return None, passed
 
-        oldest = waiting[0]
-        debt = turns.get(str(oldest[0]))
-        protected = debt and debt[2] >= _MAX_PASSES
-        next_up = oldest if protected else min(waiting, key=rank)
-        if next_up[0] != index and (protected or lane >= rank(next_up)):
-            # An absent owner must not serialize a multi-slot machine. Keep
-            # enough CPU and every other shared dimension for its next grant.
-            hint = turns.get(str(next_up[0]))
-            if not hint or hint[3] is None or next_up[3] > remaining:
-                return False
-            if total._change(_unpack(hint[3]), 1).exceeds(self.limits):
-                return False
-        if oldest[0] != index and not protected:
-            state.setdefault("turns", {}).setdefault(
-                str(oldest[0]), [oldest[2], _ORDINARY, 0, None])[2] += 1
-        return True
+    def queue_usage(self):
+        """Inspect shared queue pressure without sampling hardware or requesting a turn."""
+        with self._ledger() as (state, used, now):
+            waiting = self._waiting(state, now)
+            turns = state.get("turns", {})
+            active = parked = dormant = limited = 0
+            for _, grant, stamp, minimum in state["records"]:
+                if grant is not None:
+                    if grant[0]:
+                        active += 1
+                    else:
+                        parked += 1
+                elif not 0 <= now - stamp <= _TURN_LIFETIME:
+                    dormant += 1
+                elif minimum > state["cap"]:
+                    limited += 1
+            protected = acquisition = slots = memory = disk = transfer = units = unknown = 0
+            compute = guarded = 0
+            free_slots = state["cap"] - used.slots
+            ceilings = dict(self.limits.units)
+            held = dict(used.units)
+            for index, _, _, minimum in waiting:
+                hint = turns.get(str(index))
+                if hint:
+                    protected += _protected(hint, now)
+                    if hint[1] == _ORDINARY and hint[3] is not None:
+                        compute += 1
+                        guarded += _protected(hint, now)
+                    acquisition += hint[1] == _LANES["acquisition"]
+                slots += minimum > free_slots
+                if not hint or hint[3] is None:
+                    unknown += 1
+                    continue
+                need = _unpack(hint[3])
+                memory += used.memory_bytes + need.memory_bytes > self.limits.memory_bytes
+                disk += (used.disk_bytes + need.disk_bytes > self.limits.disk_bytes or
+                         used.files + need.files > self.limits.files)
+                transfer += (used.transfers + need.transfers > self.limits.transfers or
+                             used.transfer_bytes + need.transfer_bytes > self.limits.transfer_bytes)
+                units += any(held.get(k, 0) + v > ceilings.get(k, 0) for k, v in need.units)
+            return MachineQueueUsage(self._automatic, self.limits, used, state["cap"], active, parked,
+                                     len(state.get("returns", {})), len(waiting), dormant, limited,
+                                     protected, acquisition, slots, memory, disk, transfer, units, unknown,
+                                     compute, guarded)
 
     def _usage(self, state, used, now):
         data = state.get("guidance")
@@ -704,12 +966,20 @@ class MachineBudget:
                 raise MachineError("Inconsistent CPU grant.")
             record[1][0] = width
             claim["granted_slots"] = width
+        if not claim["requested_slots"]:
+            _signals.notify(admission.machine_page, admission.machine_index, parked=True)
         return width
 
-    def _claim(self, admission, request, queued, local_room):
+    def _claim(self, admission, request, queued, local_room, queue):
+        if (queued and admission.plan is None and admission.workload not in _LANES
+                and admission.reason != "machine_busy" and os.getpid() == self._pid
+                and self._page_ref is not None and _signals.busy(self._page_ref())):
+            with _phase("machine_busy_skip"):
+                raise ResourceBusy("machine_busy")
         sample = self._sample(deferred=admission.defer_probe)
         claim = dict(requested_slots=request.slots)
-        with self._ledger(claim) as (state, used, now):
+        with self._ledger(claim, subscriber=admission) as (state, used, now):
+            before, admission.machine_before = admission.machine_before, None
             self._adjust(state, sample, used, now)
             minimum = admission.min_slots or request.slots
             if admission.plan:
@@ -749,8 +1019,11 @@ class MachineBudget:
             waiting = self._waiting(state, now)
             index = admission.machine_index
             lane = _LANES.get(admission.workload, _ORDINARY)
-            if not reason and not self._turn(state, waiting, index, lane, room - request.slots, total):
-                reason = "turn"
+            blocker, passed = None, ()
+            if not reason:
+                blocker, passed = self._turn(state, waiting, index, lane, room - request.slots, total, shared, now)
+                if blocker is not None:
+                    reason = "turn"
             if self._automatic and used.slots and reason in ("load", "slots", "turn") and state["cap"] < 4:
                 # Only a real collision can accelerate the existing ramp.
                 # All clients share the same deadline and observation count.
@@ -782,7 +1055,12 @@ class MachineBudget:
                 if reason:
                     turns = state.setdefault("turns", {})
                     hint = turns.get(str(index))
-                    skipped = hint[2] if hint and record in waiting else 0
+                    # Preserve time protection across the one-second lease
+                    # refresh, without adding a field to the shared journal.
+                    skipped = 0
+                    if hint and record in waiting:
+                        # Aging alone must not trigger another ledger write.
+                        skipped = _MAX_PASSES if record[2] != hint[0] and _protected(hint, now) else hint[2]
                     record[3] = admission.min_slots or request.slots
                     needs = replace(shared, slots=record[3]) if admission.min_slots is not None else shared
                     turns[str(index)] = [record[2], lane, skipped, _pack(needs)]
@@ -790,6 +1068,58 @@ class MachineBudget:
             admission.machine_reason = (sustained._status(state).reason if cap < state["cap"] else state["reason"])
             claim.update(granted_slots=0 if reason else request.slots,
                          blocked_by="machine_" + reason if reason else None)
+            if passed:
+                # Only a contested bypass needs both approvals before publication.
+                # Do not publish a second ledger update or attempt to undo a pass
+                # against a possibly reused ticket after dropping the gate.
+                try:
+                    admission._stage_bypass(queue, request)
+                except ResourceBusy:
+                    # The tentative grant is not visible to any peer. Drop
+                    # its lease after releasing the host lock.
+                    admission.release_machine()
+                    raise
+                for peer in passed:
+                    state.setdefault("turns", {}).setdefault(
+                        str(peer[0]), [peer[2], _ORDINARY, 0, None])[2] += 1
         if reason:
+            if before and queued and index is not None and lane == _ORDINARY:
+                guarded = skipped >= _MAX_PASSES or now >= record[2] + _SERVICE_WINDOW
+                # A protected ticket can pass an older unprotected one. Never
+                # put it to sleep behind a merely predicted turn conflict.
+                watch = _signals.watch(before, records, reason, needs, self.limits, blocker,
+                                       index=index, waiting=() if guarded else waiting, turns=turns)
+                if watch:
+                    admission.machine_watch = watch, perf_counter_ns()
+                    # Preserve a short watchdog for crashes, old owners,
+                    # counter wrap and policy changes without a release.
+                    delay = .004 if guarded else min(.008, record[2] + _SERVICE_WINDOW - monotonic())
+                    admission.machine_retry_at = perf_counter() + max(0., delay)
+                    raise ResourceBusy("machine_" + reason)
+            # Only a batch that already owns a live turn can defer polling.
+            # A gate collision is not a new resource decision. Preserve the
+            # retry streak through it. Protecting a ticket does not free
+            # a resource still held by a running job.
+            if (admission.workload == "batch" and admission.plan is None and queued
+                    and index is not None and hint
+                    and reason in ("memory_bytes", "disk_bytes", "files", "turn", "slots")
+                    and admission.reason in ("machine_" + reason, "machine_busy")):
+                recording, _, protected = self._contention()
+                admission.machine_retries = min(4, admission.machine_retries + 1)
+                base = min(.002, max(.00075, self._publish_seconds))
+                guarded = skipped >= _MAX_PASSES or now >= record[2] + _SERVICE_WINDOW
+                ceiling = .002 if protected else .008 if recording else .006
+                if guarded:
+                    # No more than 4 ms between scheduled probes of occupied
+                    # resources. A pure priority conflict can clear immediately.
+                    ceiling = 0. if reason == "turn" else .004
+                multiplier = 2 ** (admission.machine_retries - 1)
+                delay = min(ceiling, base * multiplier * (2 if recording else 1))
+                if not guarded:
+                    delay = min(delay, max(0., record[2] + _SERVICE_WINDOW - monotonic()))
+                admission.machine_retry_at = perf_counter() + delay if delay else 0.
+            else:
+                admission.machine_retries = 0
             raise ResourceBusy("machine_" + reason)
+        admission.machine_retries = 0
         return request

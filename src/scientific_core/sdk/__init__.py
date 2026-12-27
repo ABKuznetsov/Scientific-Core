@@ -403,13 +403,13 @@ class Application:
 
     @staticmethod
     def restore_project_file(path, target, *, expected_id=None, backup=None, inline_limit=None,
-                             storage_budget=None, storage_timeout=None, catalog_limit=None):
-        """Publish a replayed embedded journal in a new directory. Backup requires a pinned ID."""
+                             storage_budget=None, storage_timeout=None, catalog_limit=None, resume=False):
+        """Publish into a new directory. With resume, verify a previous publication by pinned ID."""
         from ..persistence.project_file import restore_project_file
         return restore_project_file(path, target, expected_id=expected_id, backup=backup,
                                     inline_limit=inline_limit, storage_budget=storage_budget,
                                     storage_timeout=storage_timeout,
-                                    catalog_limit=catalog_limit)
+                                    catalog_limit=catalog_limit, resume=resume)
 
     @staticmethod
     def open_journal(directory, *, streaming=True, inline_limit=None, embedded=False,
@@ -521,7 +521,7 @@ class Application:
         from .publication import ProjectPublications
         from ..resources import (Resources, ResourceGroup, PreparedCache, WORKLOADS, ResourceHost, Telemetry,
                                  MachineBudget, SystemTelemetry, Continuation, AcousticBudget, AcousticStatus,
-                                 MachineDecision, MachineUsage, SensorStatus, Temperature, Trend, ThermalForecast, cpu_widths,
+                                 MachineDecision, MachineUsage, MachineQueueUsage, SensorStatus, Temperature, Trend, ThermalForecast, cpu_widths,
                                  CpuTiming, CpuEstimate, CpuCalibration, calibrate_cpu,
                                  BatchTiming, BatchEstimate, BatchPlan, BlockReport, NativeUsage,
                                  ThermalPoint, ThermalProfile, ThermalResponse, SustainedLoad,
@@ -529,7 +529,7 @@ class Application:
         from ..updates import (Artifact, Catalog, Health, Installer, SignedCatalog, UpdatePlanner,
                                UpdatePolicy, UpdateStore)
         from ..tasks import (TaskManager, TaskStream, TaskCompletion, DurableTaskStream,
-                             StreamEntry, DurableCompletion, BatchProcessor)
+                             StreamEntry, StreamRecovery, DurableCompletion, BatchProcessor)
         from ..events import EventCursor
         from ..ui_model import PlotFrame, PlotNavigation, SceneModel, SceneNavigation, SceneView
         from ..ui_model.workspace import Workspace
@@ -585,7 +585,7 @@ class Application:
                       "description": operation.__doc__, "interface_version": API_VERSION}
                      for name, operation in operations]
         resource_api = (Application.resources, Resources, ResourceHost, ResourceHost.local, ResourceHost.usage,
-                        ResourceHost.interaction, ResourceGroup.memory_status, ResourceGroup.close,
+                        ResourceHost.interaction, ResourceHost.queue_usage, ResourceGroup.memory_status, ResourceGroup.close,
                         ResourceGroup.buffer_pool, ResourceGroup.project_readers,
                         ResourceHost.sample, ResourceHost.recording_usage, MachineBudget, MachineBudget.default,
                         MachineBudget.set_acoustic_budget, AcousticBudget, AcousticStatus,
@@ -596,7 +596,8 @@ class Application:
                         MachineBudget.thermal_profiles, MachineBudget.reset_thermal_model,
                         ExecutionContext.recommended_slots, ExecutionContext.wait_for,
                         ThermalPoint, ThermalProfile, ThermalResponse, ThermalResponse.project, SustainedLoad,
-                        MachineBudget.usage, MachineBudget.refresh, SystemTelemetry, ResourceGroup.child, Implementation, plan,
+                        MachineBudget.usage, MachineBudget.queue_usage, MachineQueueUsage, MachineBudget.refresh,
+                        SystemTelemetry, ResourceGroup.child, Implementation, plan,
                         ResourceGroup.queue, ResourceGroup.adaptive_queue, Continuation,
                         ResourceGroup.task_stream, TaskStream.submit, TaskStream.poll, TaskStream.cancel,
                         TaskStream.submit_many, TaskStream.process_batch,
@@ -606,9 +607,11 @@ class Application:
                         ResourceGroup.create_task_stream, ResourceGroup.open_task_stream,
                         DurableTaskStream.submit, DurableTaskStream.seal, DurableTaskStream.cancel,
                         DurableTaskStream.submit_many, DurableTaskStream.process_batch,
+                        DurableTaskStream.acknowledge_and_submit, DurableTaskStream.poll_adaptive,
                         DurableTaskStream.poll, DurableTaskStream.acknowledge, DurableTaskStream.inspect,
                         DurableTaskStream.interrupted, DurableTaskStream.reconcile, DurableTaskStream.retry,
                         DurableTaskStream.resources, DurableTaskStream.close, StreamEntry, DurableCompletion,
+                        DurableTaskStream.recovery_status, StreamRecovery,
                         TaskManager.continuation, TaskManager.memory_warning,
                         ResourceGroup.run, ResourceGroup.drain_acquisition, ResourceGroup.reserve, ResourceGroup.prepared_cache,
                         PreparedCache.ready, PreparedCache.acquire, PreparedCache.usage, PreparedCache.close,
@@ -662,12 +665,14 @@ class Application:
                     "operations": operations}
 
         recovery_api = {SQLiteProvider: ("prepare_receipts",), DataSource: ("receipt", "write_once"),
-                        ResourceGroup: ("create_task_stream", "open_task_stream"),
-                        DurableTaskStream: ("inspect", "interrupted", "retry", "reconcile", "acknowledge",
+                        ResourceGroup: ("create_task_stream", "open_task_stream", "recover_project_file"),
+                        DurableTaskStream: ("inspect", "recovery_status", "interrupted", "retry", "reconcile", "acknowledge",
+                                            "acknowledge_and_submit", "poll_adaptive",
                                             "submit_many", "process_batch", "processor"),
                         DurableExecutor: ("submit", "run", "retry", "local_attempts", "reconcile",
                                           "reconnect", "inspect_local"),
-                        Application: ("probe_storage", "open_journal", "inspect_journal", "recover_journal"),
+                        Application: ("probe_storage", "open_journal", "inspect_journal", "recover_journal",
+                                      "restore_project_file"),
                         ResourceScope: ("status", "close"),
                         ProjectSession: ("publish_result", "command_receipt", "command_run"),
                         SessionJournal: ("output_receipt", "accept_output", "accept_migration", "verify", "backup", "compact",
@@ -720,7 +725,8 @@ class Application:
                                            Port, ContractRegistry.array_issues, IndexRegion, IndexRegion.select,
                                            ValueMap, ExecutionOutcome, Application.trace_value, VirtualArray.source_cell),
                 "project_files": local_api(SessionJournal.save_project_file, Application.open_project_file,
-                                           Application.restore_project_file, ProjectFile.info, ProjectFile.arrays,
+                                           Application.restore_project_file, ResourceGroup.recover_project_file,
+                                           ProjectFile.info, ProjectFile.arrays,
                                            ResourceGroup.project_readers, ProjectReaders.open, ProjectReaders.stats,
                                            ProjectReaders.close, ProjectReaders.trim_history,
                                            ProjectFile.index_history, ProjectFile.index_history_async,

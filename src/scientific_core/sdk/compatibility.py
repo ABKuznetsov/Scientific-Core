@@ -19,12 +19,16 @@ def require_sdk(required):
 def sdk_diagnostic(error):
     """Classify a failure without including stored data, file names or exception text."""
     import errno
+    import sqlite3
     from concurrent.futures import CancelledError
     from ..events import BookmarkError, CursorConflict
     from ..persistence.journal import JournalCommitUnknown, JournalInvalid, JournalPositionConflict, PendingProjectEdits
     from ..platform_storage import StorageBusy
     from ..resources import AdmissionTimeout, MachineError, ResourceBusy
-    from ..runtime import ExternalProcessError, NativeThreadLimit
+    from ..runtime import ExecutionTimeout, ExternalProcessError, NativeThreadLimit
+    from ..tasks import StreamCommitUnknown
+    from ..tasks.stream import ReceiptMemoryError
+    from ..tasks.stream_log import DeliveryBudgetError, StreamInvalid, StreamOwnerBusy
     from ..resources.storage import StorageQuotaExceeded
     from ..persistence import CheckpointConflict, DirectorySyncError
     from ..project import ProjectConflict
@@ -38,6 +42,24 @@ def sdk_diagnostic(error):
         code = "resource.native_threads"
     elif isinstance(error, ExternalProcessError):
         code = "execution.external_exit"
+    elif isinstance(error, ExecutionTimeout):
+        code = "execution.timeout"
+    elif isinstance(error, StreamCommitUnknown):
+        code = "stream.commit_unknown"
+    elif isinstance(error, StreamOwnerBusy):
+        code = "storage.busy"
+    elif isinstance(error, StreamInvalid):
+        code = "journal.invalid"
+    elif isinstance(error, sqlite3.Error) and isinstance(getattr(error, "sqlite_errorcode", None), int):
+        # Extended SQLite codes retain the primary result in their low byte.
+        code = {sqlite3.SQLITE_BUSY: "storage.busy", sqlite3.SQLITE_LOCKED: "storage.busy",
+                sqlite3.SQLITE_FULL: "storage.full", sqlite3.SQLITE_READONLY: "storage.read_only",
+                sqlite3.SQLITE_IOERR: "storage.device", sqlite3.SQLITE_PERM: "access.denied",
+                sqlite3.SQLITE_AUTH: "access.denied", sqlite3.SQLITE_CANTOPEN: "io.error",
+                sqlite3.SQLITE_CORRUPT: "journal.invalid", sqlite3.SQLITE_NOTADB: "journal.invalid"
+                }.get(error.sqlite_errorcode & 255, "unknown")
+    elif isinstance(error, (ReceiptMemoryError, DeliveryBudgetError)):
+        code = "resource.memory"
     elif isinstance(error, AdmissionTimeout):
         code = "resource.admission_timeout"
     elif isinstance(error, MachineError):
@@ -88,6 +110,7 @@ def sdk_diagnostic(error):
 
 
 _ACTIONS = {
+    "execution.timeout": "review_execution_limit", "stream.commit_unknown": "reopen_and_verify",
     "resource.native_threads": "check_worker_parallelism", "execution.external_exit": "inspect_worker",
     "array.incompatible": "check_array_declarations", "resource.memory": "reduce_working_set",
     "resource.admission_timeout": "retain_input", "resource.backpressure": "retain_input",
@@ -148,7 +171,8 @@ def sdk_manifest():
     from ..persistence.project_file import ProjectFile
     from ..persistence.readers import ProjectReaders
     from ..resources import MachineBudget, ResourceGroup, ResourceHost, Resources, Reservation, PreparedKey, PreparedCache
-    from ..tasks import TaskManager
+    from ..resources import PersistentStorageBudget
+    from ..tasks import BatchProcessor, DurableTaskStream, TaskManager, TaskStream
     from ..data import BufferPool, BufferSnapshot, DataCache, SharedColumn, StreamRecording
     from ..transport.chunks import ChunkAssembly, ChunkStore
     from ..data import ArrayCatalog, GridArray, GridContinuity, GridSpec, GridWindow
@@ -323,28 +347,34 @@ def sdk_manifest():
     add(MachineBudget, "MachineBudget", errors=arguments)
     add(MachineBudget.default, "MachineBudget", "process")
     add(MachineBudget.usage, "MachineUsage", "process", "reconcile_leases", machine)
+    add(MachineBudget.queue_usage, "MachineQueueUsage", "process", "reconcile_leases", machine)
     add(MachineBudget.refresh, "MachineUsage", "process", "refresh_budget", machine)
     add(WorkerLimits, "WorkerLimits", errors=arguments)
     add(WorkerLimits.capabilities, "dict")
     add(ProcessAdapter, "ProcessAdapter", errors=("argument.type",))
     worker = (*managed, "operation.cancelled", "resource.memory", "access.denied", "io.error", "unknown")
-    add(ProcessAdapter.invoke, "object", "host", "return_result", worker, access="trusted_worker")
+    execution = (*worker, "execution.timeout")
+    add(ProcessAdapter.invoke, "object", "host", "return_result", execution, access="trusted_worker")
     add(LocalRuntime.prepare, "ProjectChange", "session", "preview_only",
-        (*worker, "lookup.missing", "project.conflict"), access="host_authorized")
+        (*execution, "lookup.missing", "project.conflict"), access="host_authorized")
     add(BatchItem, "BatchItem")
-    add(prepare_batch, "tuple[BatchResult]", "session", "candidate_per_item", worker,
+    add(prepare_batch, "tuple[BatchResult]", "session", "candidate_per_item", execution,
         access="host_authorized")
     add(SceneNavigation, "SceneNavigation", "host", "own_scene_index", (*worker, "resource.busy"))
     add(SceneNavigation.close, "None", "host", "retire_scene_index", ("io.error",))
     add(ResourceHost, "ResourceHost", errors=arguments)
     add(ResourceHost.usage, "ResourceUsage")
+    add(ResourceHost.queue_usage, "QueueUsage")
+    add(PersistentStorageBudget, "PersistentStorageBudget", errors=(*read, "argument.type", "storage.missing"),
+        access="read")
+    add(PersistentStorageBudget.usage, "StorageUsage", errors=read, access="read")
     add(Application.resources, "ResourceGroup", "session", "create_group", managed)
     add(ResourceGroup.child, "ResourceGroup", "session", "create_group", managed)
     add(ResourceGroup.run, "object", "host", "return_result",
         (*machine, "argument.type", "resource.admission_timeout", "resource.memory",
-         "operation.cancelled", "session.closed", "unknown"))
+         "operation.cancelled", "session.closed", "unknown", "execution.timeout"))
     external = ("resource.native_threads", "execution.external_exit", "operation.cancelled",
-                "storage.missing", "argument.type", "unknown")
+                "storage.missing", "argument.type", "unknown", "execution.timeout")
     add(ResourceGroup.run_blocks, "BlockReport", "host", "accept_per_block",
         (*machine, *external, "resource.admission_timeout", "resource.memory", "session.closed"))
     add(ExecutionContext.run_external, "ExternalRun", "host", "return_result",
@@ -405,6 +435,49 @@ def sdk_manifest():
     add(TaskManager.take_result, "object", "host", "transfer_result", ("lookup.missing",))
     add(TaskManager.discard_result, "None", "queue", "discard_result")
     add(TaskManager.close, "None", "queue", "close_queue")
+    # Live streams own volatile receipts. Durable streams commit jobs and
+    # delivery IDs before returning them to the host, which confirms the batch.
+    stream_io = ("stream.commit_unknown", "storage.busy", "storage.full", "storage.read_only",
+                 "storage.device", "access.denied", "journal.invalid", "io.error", "unknown")
+    add(ResourceGroup.task_stream, "TaskStream", "session", "create_stream", managed)
+    add(ResourceGroup.create_task_stream, "DurableTaskStream", "session", "create_stream_log",
+        (*managed, *stream_io, "storage.exists"), access="write")
+    add(ResourceGroup.open_task_stream, "DurableTaskStream", "session", "verify_before_dispatch",
+        (*managed, *stream_io, "storage.missing", "resource.memory"), access="read_and_lock")
+    for cls, row, durable in ((TaskStream, "TaskCompletion", False),
+                              (DurableTaskStream, "DurableCompletion", True)):
+        access = "write" if durable else "local"
+        common = (*managed, *stream_io) if durable else managed
+        submit = (*common, "resource.backpressure", "resource.memory")
+        if durable:
+            submit += ("stream.conflict",)
+        poll = (*common, "resource.machine", "resource.machine_profile", "resource.memory")
+        add(cls.submit, "int", "stream", "commit_input" if durable else "enqueue", submit, access=access)
+        add(cls.submit_many, "tuple[int]", "stream", "commit_batch" if durable else "enqueue_batch",
+            submit, access=access)
+        add(cls.seal, "None", "stream", "end_input", common, access=access)
+        add(cls.cancel, "bool" if durable else "Task", "stream", "request_cancel",
+            (*common, "lookup.missing"), access=access)
+        add(cls.poll, f"tuple[{row}] | None", "stream", "offer_until_ack", poll, access=access)
+        add(cls.acknowledge, "None", "stream", "acknowledge_delivery", common, access=access)
+        if durable:
+            add(cls.acknowledge_and_submit, "tuple[int]", "stream", "acknowledge_and_refill", submit, access=access)
+            add(cls.poll_adaptive, f"tuple[{row}] | None", "stream", "offer_until_ack", poll, access=access)
+        add(cls.process_batch, "bool", "stream", "ack_after_accept",
+            tuple(dict.fromkeys((*poll, "operation.cancelled", "resource.busy", "unknown"))), access=access)
+        add(cls.processor, "BatchProcessor", "stream", "own_consumer", common, access=access)
+        add(cls.resources, "TaskResources", "stream")
+        add(cls.close, "None", "stream", "preserve_journal" if durable else "discard_receipts",
+            common, access=access)
+    reconcile = (*managed, *stream_io)
+    add(DurableTaskStream.inspect, "StreamEntry", "stream", errors=(*reconcile, "lookup.missing", "resource.memory"), access="read")
+    add(DurableTaskStream.recovery_status, "StreamRecovery", "stream", errors=reconcile)
+    add(DurableTaskStream.interrupted, "tuple[StreamEntry]", "stream", errors=reconcile, access="read")
+    add(DurableTaskStream.reconcile, "None", "stream", "commit_verified_receipt", reconcile, access="write")
+    add(DurableTaskStream.retry, "None", "stream", "requeue_interrupted", reconcile, access="write")
+    add(BatchProcessor.poll, "bool", "stream", "ack_after_accept",
+        (*reconcile, "resource.machine", "resource.memory"), access="write")
+    add(BatchProcessor.close, "None", "stream", "release_consumer", managed)
     add(ResourceGroup.buffer_pool, "BufferPool", "session", "create_pool", managed)
     add(BufferPool.writer, "BufferWriterContext", "session", "lease_buffers",
         ("resource.busy", "resource.backpressure", "resource.memory", "session.closed"))
@@ -442,6 +515,9 @@ def sdk_manifest():
     add(ProjectFile.close, "None", publication="close_file")
     add(Application.restore_project_file, "ProjectFileRecovery.v1", publication="new_directory",
         errors=file_write, access="read_and_create")
+    add(ResourceGroup.recover_project_file, "ProjectFileRecovery.v1", "host", "create_or_confirm_by_id",
+        tuple(dict.fromkeys((*file_write, *machine, "resource.admission_timeout", "execution.timeout"))),
+        access="read_and_create")
     add(SessionJournal.collect_unused_blocks, "BlockCollection.v1", "session", "optional_delete",
         file_write, access="exclusive_storage")
     add(SessionJournal.resume_block_collection, "BlockCollection.v1", "session", "resume_delete",
@@ -566,7 +642,8 @@ def sdk_manifest():
                         "project_status": "v1", "history_page": "v1", "action_catalog": "v1",
                         "preview_recovery": "1-3", "array_tree": "chunk-tree-v1", "project_file": "SCPROJ01",
                         "journal_arrays": "catalog-v1", "segmented_catalog": "catalog-v2",
-                        "array_catalog_id": "sha256-v1", "result_layout": "external-result-layout-v1"},
+                        "array_catalog_id": "sha256-v1", "result_layout": "external-result-layout-v1",
+                        "journal_head": "1-2", "task_stream": "sqlite-v1-2"},
             "operations": operations, "diagnostics": dict(_ACTIONS)}
 
 
@@ -598,6 +675,16 @@ def _validate(document):
         Signature(params)  # Reject duplicates, illegal parameter order and invalid defaults.
 
 
+_DEADLINE_OPERATIONS = frozenset({
+    "scientific_core.runtime.adapters.ProcessAdapter.invoke",
+    "scientific_core.runtime.LocalRuntime.prepare",
+    "scientific_core.runtime.batch.prepare_batch",
+    "scientific_core.resources.budget.ResourceGroup.run",
+    "scientific_core.resources.budget.ResourceGroup.run_blocks",
+    "scientific_core.runtime.context.ExecutionContext.run_external",
+})
+
+
 def compare_sdk(required, available=None):
     """Check a saved client contract against this installation or an exported candidate.
 
@@ -618,6 +705,9 @@ def compare_sdk(required, available=None):
             issue(field + "_changed", field)
     for field, code in (("formats", "format_changed"), ("diagnostics", "diagnostic_changed")):
         for key, value in required[field].items():
+            if (field == "formats" and key == "task_stream" and value == "sqlite-v1"
+                    and available[field].get(key) == "sqlite-v1-2"):
+                continue
             if (field == "formats" and key == "preview_recovery" and value == "1-2"
                     and available[field].get(key) == "1-3"):
                 continue  # Legacy files remain readable. Unproven array bindings cannot be reused.
@@ -634,7 +724,14 @@ def compare_sdk(required, available=None):
         for field in ("result", "publication", "owner", "access"):
             if old[field] != new[field]:
                 issue(field + "_changed", name)
-        if set(old["errors"]) != set(new["errors"]):
+        previous, current_errors = set(old["errors"]), set(new["errors"])
+        # Earlier profiles classified a cooperative deadline as io.error.
+        # Allow only this refinement, and only for clients predating that code.
+        if ("execution.timeout" not in required["diagnostics"] and
+                available["diagnostics"].get("execution.timeout") == _ACTIONS["execution.timeout"] and
+                "io.error" in previous and name in _DEADLINE_OPERATIONS):
+            current_errors.discard("execution.timeout")
+        if previous != current_errors:
             issue("errors_changed", name)
         before = {p["name"]: p for p in old["parameters"]}
         after = {p["name"]: p for p in new["parameters"]}

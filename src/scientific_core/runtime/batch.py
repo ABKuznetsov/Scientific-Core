@@ -10,7 +10,7 @@ from ..project import ProjectChange
 from ..revisions import Snapshot
 from ..transport.memory import _task_memory
 from . import ExecutionContext, InvocationResult, ProcessAdapter
-from .adapters import _invoke
+from .adapters import _invoke, _worker_reply
 from .context import _active
 from .external import _ThreadProbe, _configure_worker
 from .worker_files import worker_files
@@ -125,13 +125,10 @@ def prepare_batch(runtime, project_id, selection, items, *, timeout=None, cancel
             with budget._lend_memory() as memory_bytes:
                 channel.send((request.values, request.data.parameters, budget.remaining, budget.slots, memory_bytes))
                 probe.observe_worker(pid)
-                while not channel.poll(0.02):
+                while (reply := _worker_reply(channel, "Batch worker")) is None:
                     budget.checkpoint()
                     probe.observe_worker(pid)
-                try:
-                    value, warnings, error = channel.recv()
-                except EOFError as failure:
-                    raise RuntimeError("Batch worker exited without a result.") from failure
+                value, warnings, error = reply
             budget.checkpoint()
             change = None
             if error is None:

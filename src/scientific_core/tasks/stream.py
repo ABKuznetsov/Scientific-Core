@@ -12,6 +12,10 @@ if TYPE_CHECKING:
     from ..resources import ResourceReport
 
 
+class ReceiptMemoryError(BufferError):
+    """The consumer and the retained delivery exceed the group budget."""
+
+
 @dataclass(frozen=True, slots=True)
 class TaskCompletion:
     """One terminal outcome identified by its zero-based submission index."""
@@ -27,7 +31,8 @@ def _bounded(items, limit):
     if not rows:
         raise ValueError("Expected at least one input.")
     if len(rows) > limit:
-        raise BufferError("Input batch exceeds the stream window.")
+        from ..resources import ResourceBusy
+        raise ResourceBusy("outstanding")
     return rows
 
 
@@ -55,7 +60,7 @@ def _consume(stream, group, consume, request, workload, flush):
     if not batch:
         return False
     if request.memory_bytes + group.retained_bytes > group.limits.memory_bytes:
-        raise BufferError("The consumer and retained receipts cannot fit together.")
+        raise ReceiptMemoryError("The consumer and retained receipts cannot fit together.")
     entered = False
 
     def invoke(ctx):
@@ -73,6 +78,15 @@ def _consume(stream, group, consume, request, workload, flush):
         return False
     stream.acknowledge(batch)
     return True
+
+
+def _retire_probes(queue):
+    # A sealed, fully acknowledged stream cannot request a new grant.
+    # Its application and the machine budget may live much longer.
+    machine = queue._group.machine
+    if machine is not None:
+        queue._group._calls.page = None
+        machine._detach_queue(id(queue._lifetime))
 
 
 class BatchProcessor:
@@ -113,7 +127,7 @@ class BatchProcessor:
         request = self._request if batch else self._final_request
         callback = self._consume if batch else self._finalize
         if request.memory_bytes + self._group.retained_bytes > self._group.limits.memory_bytes:
-            raise BufferError("The consumer and retained receipts cannot fit together.")
+            raise ReceiptMemoryError("The consumer and retained receipts cannot fit together.")
 
         def execute(ctx):
             ctx.checkpoint()
@@ -145,7 +159,7 @@ class BatchProcessor:
                     # More live completions may have arrived after we queued the consumer.
                     manager.cancel(self._stage)
                     self._error = "The pending handler no longer fits alongside retained receipts."
-                    raise BufferError(self._error)
+                    raise ReceiptMemoryError(self._error)
                 return False
             if task.status is not Status.SUCCEEDED:
                 self._error = f"{self._stage} processing failed. {task.error or task.status.value}"
@@ -159,6 +173,7 @@ class BatchProcessor:
             manager._retire_private(self._stage)
             self._stage = self._batch = None
             if self._done:
+                _retire_probes(manager)
                 return True
         batch = stream._poll(False, idle=self)
         if batch:
@@ -166,6 +181,7 @@ class BatchProcessor:
         elif stream.done:
             if self._finalize is None:
                 self._done = True
+                _retire_probes(manager)
             else:
                 self._submit(None)
         return self._done
@@ -290,12 +306,14 @@ class TaskStream:
         return indices
 
     def _enqueue(self, work, *, slots=1, memory_bytes=0, request=None, min_slots=None,
-                 start_wait=0., workload="foreground", timeout=None, result_reserve_bytes=None):
+                 start_wait=0., workload="foreground", timeout=None, result_reserve_bytes=None,
+                 input_bytes=0):
         self._open()
         if self._sealed or not callable(work):
             raise ValueError("Expected an open input and callable work.")
         if not self.available:
-            raise BufferError("Acknowledge a result batch before submitting more work.")
+            from ..resources import ResourceBusy
+            raise ResourceBusy("outstanding")
         queue = self._queue
         index = queue._sequence
         store, limit = self._store, self._receipt_bytes
@@ -319,13 +337,15 @@ class TaskStream:
         queue._submit(str(index), execute, slots=slots, memory_bytes=memory_bytes,
                       request=request, min_slots=min_slots, start_wait=start_wait,
                       workload=workload, timeout=timeout, plan=self._plan,
-                      result_reserve_bytes=result_reserve_bytes, collect=True, defer=True)
+                      result_reserve_bytes=result_reserve_bytes, collect=True, defer=True, input_bytes=input_bytes)
         return index
 
     def seal(self):
         """End input without cancelling accepted work. Flush the last partial batch on poll."""
         self._open()
         self._sealed = True
+        if self.done:
+            _retire_probes(self._queue)
 
     def cancel(self, index):
         self._open()
@@ -402,6 +422,8 @@ class TaskStream:
             queue._ready[:] = [item for item in queue._ready if item[1] in queue._jobs]
             heapify(queue._ready)
         self._batch = None
+        if self.done:
+            _retire_probes(queue)
 
     def _release(self):
         self._batch = self._store = self._plan = None

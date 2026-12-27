@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scientific-core"
-version = "0.2.1b7"
+version = "0.2.1b8"
 description = "Python infrastructure and SDK for scientific data, reproducible workflows and local execution."
 readme = { text = """# Scientific Core
 
@@ -14,15 +14,16 @@ provenance, operation contracts, local tasks, workflows and renderer-independent
 
 Requires Python 3.11 or newer. The runtime uses the Python standard library.
 
-Beta 7 adds bounded execution of short calculations with `group.run_blocks()`
-and supervised local commands with `ctx.run_external()`. Native thread
-observations include idle threads and may miss peaks between samples.
-The host receives complete blocks after their resource grants are released.
+Beta 8 verifies durable queue records in chunks of up to 64 KiB. Use
+`stream.recovery_status()` to check the scan and identify pending work
+that needs more memory. Workers still receive contiguous input bytes.
+The resource scheduler coordinates competing queues and wakes waiting
+workers when shared resources become available.
 
-Use `project.command_run(command_id)` to look up the recorded provenance
-of a committed calculation. Keep a separate copy of your original projects
-before upgrading. Beta 7 reads beta 6 checkpoints. Older installations
-cannot open session formats 5 through 8 with linked action history.
+Before upgrading, close queues and back up projects with their external
+data. Beta 8 reads beta 7 journals. Writing a linked command or requesting
+temporary disk space or files can upgrade a journal or queue to format 2.
+Beta 7 cannot open these upgraded files. Keep the originals for rollback.
 
 Use `app.resources().project_readers()` to share a portable file index across
 independent readers. Build the command history index in the background,

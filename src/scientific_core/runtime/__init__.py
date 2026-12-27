@@ -1,7 +1,7 @@
 """Synchronous host execution producing a separately acceptable project change."""
 
 from dataclasses import dataclass, field, replace
-from .context import ExecutionContext, current_execution, _active
+from .context import ExecutionContext, ExecutionTimeout, current_execution, _active
 from .external import ExternalRun, ExternalProcessError, NativeThreadLimit
 from .diagnostics import _phase
 from .adapters import DirectAdapter, PackageMethod, ProcessAdapter, RuntimeAdapter, WorkerLimits

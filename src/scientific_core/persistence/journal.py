@@ -100,27 +100,37 @@ def _authorize_output(authorize, handle, step_id):
         context.checkpoint()
 
 
-def _head(generation, count, digest):
-    body = [1, generation, count, digest]
+def _head(generation, count, digest, linked_from=None):
+    # A v1 writer can replay an action delta but would drop its run on compaction.
+    # Keep the transition index so older, already issued positions stay valid.
+    body = ([1, generation, count, digest] if linked_from is None else
+            [2, generation, count, digest, linked_from])
     return _canonical([body, sha256(_canonical(body)).hexdigest()])
 
 
 def _read_head(root):
-    # HEAD v1 is a fixed pair of digests, a generation and a counter.
+    # Both versions fit a fixed bound, including the v2 transition counter.
     # Never allocate in proportion to the size of a damaged file.
     with (root / "HEAD").open("rb") as stream:
         return stream.read(257)
 
 
 def _parse_head(raw):
+    return _parse_marker(raw)[:3]
+
+
+def _parse_marker(raw):
     if len(raw) > 256:
         raise JournalInvalid("Oversized journal HEAD.")
     try:
-        (version, generation, count, digest), checksum = json.loads(raw)
-        if (version == 1 and type(count) is int and count >= 0
+        (version, generation, count, digest, *extra), checksum = json.loads(raw)
+        linked_from = extra[0] if extra else None
+        if (type(count) is int and count >= 0
+                and (version == 1 and not extra or version == 2 and len(extra) == 1
+                     and type(linked_from) is int and 1 <= linked_from <= count)
                 and re.fullmatch("[0-9a-f]{32}", generation) and re.fullmatch("[0-9a-f]{64}", digest)
-                and raw == _head(generation, count, digest)):
-            return generation, count, digest
+                and raw == _head(generation, count, digest, linked_from)):
+            return generation, count, digest, linked_from
     except (ValueError, TypeError):
         pass
     raise JournalInvalid("Invalid journal HEAD.")
@@ -189,7 +199,7 @@ def _read_segment(path, previous, *, destination=None):
 
 
 def _verify_chain(root, head, *, destination=None, required_prefix=None, positions=None):
-    generation, count, expected = _parse_head(head)
+    generation, count, expected, linked_from = _parse_marker(head)
     previous, total = None, 0
     prefix_found = required_prefix is None
     for number in range(count + 1):
@@ -198,7 +208,8 @@ def _verify_chain(root, head, *, destination=None, required_prefix=None, positio
         previous, size = _read_segment(source, previous, destination=target)
         total += size
         if positions is not None or not prefix_found:
-            position = sha256(_head(generation, number, previous)).hexdigest()
+            boundary = linked_from if linked_from is not None and number >= linked_from else None
+            position = sha256(_head(generation, number, previous, boundary)).hexdigest()
             if positions is not None:
                 positions.add(position)
             prefix_found = prefix_found or position == required_prefix
@@ -1004,23 +1015,30 @@ class SessionJournal:
                 with writing.workspace() as window:
                     with _phase("journal_encode"):
                         if full:
+                            # Linked session formats 5–8 already reject the old writer.
+                            linked_from = None
                             generation, count, previous = uuid4().hex, 0, None
                             session = writing.Session(self.app, history, window, True, deduplicate)
                             parts = session.parts
                             commands = len(self.app.commands._events)
                             size = session.measure() if budget is not None or only_if_smaller else None
                         else:
-                            generation, count, previous = _parse_head(self._head)
+                            generation, count, previous, linked_from = _parse_marker(self._head)
                             prefix = None if tasks is None else _task_prefix(self._tasks, history)
                             parts = _delta(self.app, self._stamp, self._cursor, history, prefix, pending, plan, window)
                             if parts is None:
                                 return JournalWrite(0, 0, 0)
                             count += 1
+                            # During direct publication the command is still private.
+                            # flush() and old b7 deltas already have their links in memory.
+                            if linked_from is None and (self.app.commands._action_runs or any(
+                                    action is not None and action.run is not None for _, _, action in pending)):
+                                linked_from = count
                             commands = len(self.app.commands._events) - self._cursor + len(pending)
                             size = sum(map(len, parts())) if budget is not None else None
                     if size is not None:
                         # Both digests in HEAD have fixed widths.
-                        total = size + len(_head(generation, count, "0" * 64))
+                        total = size + len(_head(generation, count, "0" * 64, linked_from))
                         if only_if_smaller and total >= current.verified_bytes + len(self._head):
                             validate()
                             if metrics is not None:
@@ -1036,7 +1054,7 @@ class SessionJournal:
                             self._discard_unpublished(segment)
                             raise
                 try:
-                    head = _head(generation, count, digest)
+                    head = _head(generation, count, digest, linked_from)
                     total = written + len(head)
                     with _phase("journal_readback"):
                         actual, size = _read_segment(segment, previous)

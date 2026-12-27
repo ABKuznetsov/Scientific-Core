@@ -147,6 +147,8 @@ class StreamRecording:
                 with _phase("recording_recover"):
                     self._restore()
                 self._scheduler = schedule()
+            if commit is None and archive_samples is None and group.machine is not None:
+                self._scheduler._local_log = self._log
             if adaptive:
                 self._scheduler._compression = _Compression(log, self._group, self._producer,
                                                             largest, compression_packets)
@@ -224,17 +226,17 @@ class StreamRecording:
         finally:
             self._producer.release()
 
-    def _write_packed(self, first, end, payload, *, write_timeout):
+    def _write_packed(self, first, end, payload, *, write_timeout, following=()):
         with self._writing_packet():
-            return self._append(first, end, payload, write_timeout)
+            return self._append(first, end, payload, write_timeout, following)
 
-    def _append(self, first, end, payload, write_timeout):
+    def _append(self, first, end, payload, write_timeout, following=()):
         observation = None
         if self._lane.window is not None:
             # Read only cached UARM state, outside the journal and queue locks.
             observation = self._lane.observe(end-first, self._scheduler._archive_signal())
         return self._log.append(first, end, None, payload, write_timeout=write_timeout,
-                                observation=observation)
+                                observation=observation, following=following)
 
     def _direct(self):
         return self._ingress.writing(direct=True) if self._ingress else nullcontext()
