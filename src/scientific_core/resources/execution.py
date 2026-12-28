@@ -26,6 +26,7 @@ class OwnerCalls:
         self._condition = Condition()
         self._active = 0
         self.page = None
+        self.release_page = None
 
     def stop(self):
         self._stop.set()
@@ -33,7 +34,15 @@ class OwnerCalls:
     def close(self):
         with self._condition:
             self._condition.wait_for(lambda: not self._active)
-            self.page = None
+        self.drop_page()
+
+    def drop_page(self):
+        # A sealed stream can retire its subscription before scope shutdown.
+        with self._condition:
+            page, release = self.page, self.release_page
+            self.page = self.release_page = None
+        if release is not None:
+            release(page)
 
     @contextmanager
     def tracked(self):

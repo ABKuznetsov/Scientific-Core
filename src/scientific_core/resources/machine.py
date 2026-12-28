@@ -213,6 +213,7 @@ class MachineBudget:
         self._queue_owners = set()
         self._lock_files = {}
         self._page_ref = None
+        self._page_users = 0
         self._last = None
         self._probed = None
         self._pending_sample = False
@@ -570,9 +571,23 @@ class MachineBudget:
                 page = _signals.open_page(self._directory)
                 if page is not None:
                     self._page_ref = ref(page)
+            if page is not None and os.name == "nt":
+                # One subscription per group, shared across its admissions.
+                # Tracebacks and diagnostic hooks may outlive every group.
+                calls.release_page = self._release_page
+                self._page_users += 1
             # A failed optional mapping should not cause I/O on every poll.
             calls.page = page if page is not None else False
         return calls.page or None
+
+    def _release_page(self, page):
+        # Serialize with subscription and snapshots. The last Windows owner
+        # must release the file even when an exception still references page.
+        with self._transactions:
+            self._page_users -= 1
+            if not self._page_users:
+                self._page_ref = None
+                page.close()
 
     @contextmanager
     def _ledger(self, claim=None, *, reset_model=False, subscriber=None):
@@ -914,6 +929,15 @@ class MachineBudget:
     def refresh(self):
         """Refresh on demand. Starts and retries also drive this automatically."""
         return self._snapshot(self._sample())
+
+    def refresh_hint(self):
+        """Optional sizing snapshot for admitted work. None grants no extra resources."""
+        try:
+            return self.refresh()
+        except ResourceBusy as exc:
+            if exc.resource != "machine_busy":
+                raise
+            return None
 
     def _poll_active(self, *, deferred=False):
         # A long job may occupy the entire local queue, with no admissions

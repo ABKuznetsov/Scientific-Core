@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scientific-core"
-version = "0.2.1b8"
+version = "0.2.1b9"
 description = "Python infrastructure and SDK for scientific data, reproducible workflows and local execution."
 readme = { text = """# Scientific Core
 
@@ -14,14 +14,20 @@ provenance, operation contracts, local tasks, workflows and renderer-independent
 
 Requires Python 3.11 or newer. The runtime uses the Python standard library.
 
-Beta 8 verifies durable queue records in chunks of up to 64 KiB. Use
+Beta 9 fixes Windows resource coordination. Closing the last resource group
+releases the wake file even if an exception is retained. For an optional
+sizing check inside an admitted job, use `machine.refresh_hint()`. If it
+returns `None`, stay within the current grant and try again later.
+Explicit `refresh()` and admission checks remain strict.
+
+Durable queues verify records in chunks of up to 64 KiB. Use
 `stream.recovery_status()` to check the scan and identify pending work
 that needs more memory. Workers still receive contiguous input bytes.
 The resource scheduler coordinates competing queues and wakes waiting
 workers when shared resources become available.
 
 Before upgrading, close queues and back up projects with their external
-data. Beta 8 reads beta 7 journals. Writing a linked command or requesting
+data. Beta 9 reads beta 7 and 8 journals. Writing a linked command or requesting
 temporary disk space or files can upgrade a journal or queue to format 2.
 Beta 7 cannot open these upgraded files. Keep the originals for rollback.
 

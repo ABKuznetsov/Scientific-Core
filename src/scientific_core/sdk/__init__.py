@@ -596,7 +596,7 @@ class Application:
                         MachineBudget.thermal_profiles, MachineBudget.reset_thermal_model,
                         ExecutionContext.recommended_slots, ExecutionContext.wait_for,
                         ThermalPoint, ThermalProfile, ThermalResponse, ThermalResponse.project, SustainedLoad,
-                        MachineBudget.usage, MachineBudget.queue_usage, MachineQueueUsage, MachineBudget.refresh,
+                        MachineBudget.usage, MachineBudget.queue_usage, MachineQueueUsage, MachineBudget.refresh, MachineBudget.refresh_hint,
                         SystemTelemetry, ResourceGroup.child, Implementation, plan,
                         ResourceGroup.queue, ResourceGroup.adaptive_queue, Continuation,
                         ResourceGroup.task_stream, TaskStream.submit, TaskStream.poll, TaskStream.cancel,

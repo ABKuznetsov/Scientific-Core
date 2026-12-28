@@ -85,7 +85,7 @@ def _retire_probes(queue):
     # Its application and the machine budget may live much longer.
     machine = queue._group.machine
     if machine is not None:
-        queue._group._calls.page = None
+        queue._group._calls.drop_page()
         machine._detach_queue(id(queue._lifetime))
 
 

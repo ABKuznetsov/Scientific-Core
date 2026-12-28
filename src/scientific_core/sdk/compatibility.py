@@ -349,6 +349,7 @@ def sdk_manifest():
     add(MachineBudget.usage, "MachineUsage", "process", "reconcile_leases", machine)
     add(MachineBudget.queue_usage, "MachineQueueUsage", "process", "reconcile_leases", machine)
     add(MachineBudget.refresh, "MachineUsage", "process", "refresh_budget", machine)
+    add(MachineBudget.refresh_hint, "MachineUsage | None", "process", "refresh_budget", machine)
     add(WorkerLimits, "WorkerLimits", errors=arguments)
     add(WorkerLimits.capabilities, "dict")
     add(ProcessAdapter, "ProcessAdapter", errors=("argument.type",))
